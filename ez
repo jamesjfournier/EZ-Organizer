@@ -1,0 +1,2413 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+# EZ Organizer — text catalog of where you put things.
+# The system sqlite3 stores the data. This file is only the interface.
+
+require "fileutils"
+require "json"
+require "net/http"
+require "open3"
+require "securerandom"
+require "socket"
+require "stringio"
+require "timeout"
+require "uri"
+
+class EzError < StandardError; end
+class EzQuit < StandardError; end
+class EzCancel < StandardError; end
+
+class EzOrganizer
+  VERSION = "1.1"
+  SHARE_PORT = 8787
+  UPDATE_REPO = "jamesjfournier/EZ-Organizer"
+
+  KINDS = %w[box drawer shelf bin cabinet closet room other].freeze
+
+  # SGR color codes. Basic colors first so they work on plain terminals.
+  ANSI = {
+    "black" => "90",
+    "red" => "31",
+    "green" => "32",
+    "yellow" => "33",
+    "blue" => "34",
+    "magenta" => "35",
+    "cyan" => "36",
+    "white" => "37",
+    "gray" => "90",
+    "orange" => "38;5;208",
+    "purple" => "38;5;141",
+    "pink" => "38;5;211",
+    "brown" => "38;5;136",
+    "navy" => "34",
+    "teal" => "36",
+    "gold" => "33",
+    "silver" => "37"
+  }.freeze
+
+  COMMANDS = {
+    "put" => :cmd_put, "add" => :cmd_put,
+    "find" => :cmd_find, "search" => :cmd_find, "where" => :cmd_find, "f" => :cmd_find,
+    "ls" => :cmd_ls, "list" => :cmd_ls,
+    "places" => :cmd_places, "boxes" => :cmd_places,
+    "place" => :cmd_place, "label" => :cmd_place,
+    "move" => :cmd_move, "mv" => :cmd_move,
+    "take" => :cmd_take,
+    "rm" => :cmd_rm, "remove" => :cmd_rm, "del" => :cmd_rm,
+    "qty" => :cmd_qty,
+    "note" => :cmd_note,
+    "rename" => :cmd_rename,
+    "path" => :cmd_path,
+    "help" => :cmd_help, "h" => :cmd_help, "?" => :cmd_help,
+    "quit" => :cmd_quit, "exit" => :cmd_quit, "q" => :cmd_quit
+  }.freeze
+
+  PLACE_ORDER = "CASE WHEN area = '' THEN 1 ELSE 0 END, area COLLATE NOCASE, name COLLATE NOCASE, id".freeze
+  ITEM_ORDER = "CASE WHEN p.area = '' THEN 1 ELSE 0 END, p.area COLLATE NOCASE, p.name COLLATE NOCASE, i.name COLLATE NOCASE, i.id".freeze
+
+  def initialize(path)
+    @path = path
+    @dir = File.dirname(path)
+    @color = !ENV["NO_COLOR"] && !ENV["EZ_NO_COLOR"] && STDOUT.tty?
+    @screen_theme = false
+    @sqlite = (ENV["EZ_SQLITE"] && !ENV["EZ_SQLITE"].empty?) ? ENV["EZ_SQLITE"] : "sqlite3"
+    unless system(@sqlite, "-version", out: File::NULL, err: File::NULL)
+      raise EzError, "sqlite3 is not available on PATH"
+    end
+    begin
+      FileUtils.mkdir_p(@dir)
+    rescue SystemCallError => e
+      raise EzError, "can't create #{@dir} (#{e.message})"
+    end
+    migrate
+    @sharing = false
+    @connected = false
+    @use_local = false
+    @server = nil
+    load_network
+  end
+
+  def run(argv)
+    if argv.empty?
+      repl
+    elsif %w[-h --help].include?(argv[0])
+      cmd_help("")
+    else
+      dispatch(argv.join(" "))
+    end
+  end
+
+  def dispatch(line)
+    line = line.to_s.strip
+    return if line.empty? || line.start_with?("#")
+    cmd, rest = line.split(/\s+/, 2)
+    rest = "" if rest.nil?
+    meth = COMMANDS[cmd.downcase]
+    raise EzError, "unknown command \"#{cmd}\". try help" unless meth
+    send(meth, rest)
+  end
+
+  # --- commands ----------------------------------------------------------
+
+  def cmd_put(rest)
+    qty, rest = leading_qty(rest, 1)
+    parts = split_sep(rest, "in")
+    raise EzError, "use: put [qty] ITEM in PLACE" unless parts
+    raw_item, raw_place, = parts
+    raw_place, note = split_note(raw_place)
+    item = clean_name(unquote(raw_item), "item")
+    place_spec = unquote(raw_place)
+    raise EzError, "which place? example: put #{item} in blue box" if place_spec.empty?
+    note = clean_note(note)
+    place, created = ensure_place(place_spec)
+    stored, prev = upsert_item(item, place["id"], qty, note)
+    full = item_by_id(stored["id"])
+    extra = []
+    extra << "new place" if created
+    extra << "was x#{prev}" if prev
+    puts assignment(full, extra)
+  end
+
+  def cmd_find(rest)
+    tokens = find_tokens(rest)
+    raise EzError, "find what? example: find hdmi" if tokens.empty?
+    if tokens.length == 1 && tokens[0] =~ /\A#(\d+)\z/
+      rows = items_where("i.id = #{qi($1)}")
+    else
+      hay = "lower(i.name || ' ' || i.notes || ' ' || p.name || ' ' || p.color || ' ' || p.area)"
+      cond = tokens.map { |t| "instr(#{hay}, #{q(t)}) > 0" }.join(" AND ")
+      rows = items_where(cond)
+    end
+    if rows.empty?
+      puts "nothing found for \"#{rest.strip}\""
+      return
+    end
+    print_items(rows, footer: true)
+  end
+
+  def cmd_ls(rest)
+    rest = rest.strip
+    if rest.empty?
+      places = all_places
+      if places.empty?
+        puts "Nothing stored yet."
+        puts
+        puts "  put hdmi cable in blue box"
+        puts "  label blue box color blue area garage"
+        puts "  find hdmi"
+        return
+      end
+      print_place_contents(places, items_where("1 = 1"))
+      return
+    end
+    places = match_places(rest)
+    raise EzError, "no place matching \"#{rest}\". try places, or: find #{rest}" if places.empty?
+    ids = places.map { |p| Integer(p["id"]) }
+    print_place_contents(places, items_where("i.place_id IN (#{ids.join(",")})"))
+  end
+
+  def cmd_places(rest)
+    rest = rest.strip
+    where = "1 = 1"
+    unless rest.empty?
+      tokens = rest.downcase.split(/\s+/).reject(&:empty?)
+      hay = "lower(p.name || ' ' || p.kind || ' ' || p.color || ' ' || p.area || ' ' || p.notes)"
+      where = tokens.map { |t| "instr(#{hay}, #{q(t)}) > 0" }.join(" AND ")
+    end
+    rows = query_rows(<<~SQL)
+      SELECT p.id, p.name, p.kind, p.color, p.area, p.notes,
+             count(i.id) AS n,
+             ifnull(sum(i.qty), 0) AS pieces
+      FROM places p
+      LEFT JOIN items i ON i.place_id = p.id
+      WHERE #{where}
+      GROUP BY p.id
+      ORDER BY CASE WHEN p.area = '' THEN 1 ELSE 0 END,
+               p.area COLLATE NOCASE, p.name COLLATE NOCASE, p.id
+    SQL
+    if rows.empty?
+      if rest.empty?
+        puts "no places yet. example: put hdmi cable in blue box"
+      else
+        puts "no places matching \"#{rest}\""
+      end
+      return
+    end
+    print_place_table(rows)
+  end
+
+  def cmd_place(rest)
+    name, attrs = parse_place_args(rest)
+    name = clean_name(name, "place name")
+    attrs = normalize_place_attrs(attrs)
+    if attrs["area"] && !attrs["area"].strip.empty?
+      attrs["area"] = clean_name(attrs["area"], "area")
+    end
+    area = attrs["area"]
+    area = nil if area.nil? || area.empty?
+
+    target = nil
+    created = false
+    if area
+      target = places_exact(name, area)[0]
+      if target.nil?
+        named = places_named(name)
+        if named.size == 1 && named[0]["area"].to_s.empty?
+          target = named[0]
+        else
+          target = create_place(name, area, attrs)
+          created = true
+        end
+      end
+    else
+      named = places_named(name)
+      if named.size > 1
+        raise ambiguous_places(named)
+      elsif named.size == 1
+        target = named[0]
+      else
+        target = create_place(name, "", attrs)
+        created = true
+      end
+    end
+
+    unless created
+      updated = set_place(target["id"], attrs)
+      target = updated if updated
+    end
+    puts "#{header_for_place(target)}   #{created ? "new place" : "updated"}"
+  end
+
+  def cmd_move(rest)
+    parts = split_sep(rest, "to")
+    raise EzError, "use: move ITEM to PLACE" unless parts
+    spec, place_spec, = parts
+    item = resolve_item(unquote(spec))
+    place_spec = unquote(place_spec)
+    raise EzError, "move ##{item["id"]} where? example: move ##{item["id"]} to red drawer" if place_spec.strip.empty?
+    dest, created = ensure_place(place_spec)
+    if Integer(dest["id"]) == Integer(item["place_id"])
+      puts "already in #{plain_place(item)}"
+      return
+    end
+    moved = move_item(item, Integer(dest["id"]))
+    full = item_by_id(moved["id"])
+    extra = []
+    extra << "new place" if created
+    extra << "merged" if Integer(moved["id"]) != Integer(item["id"])
+    puts assignment(full, extra)
+  end
+
+  def cmd_take(rest)
+    qty, spec = leading_qty_optional(rest)
+    item = resolve_item(spec)
+    have = Integer(item["qty"])
+    if qty.nil? || qty == have
+      delete_item(item["id"])
+      puts "removed ##{item["id"]} #{item["name"]} from #{plain_place(item)}"
+    elsif qty > have
+      raise EzError, "only #{have} of ##{item["id"]} #{item["name"]} there"
+    else
+      left = have - qty
+      one(<<~SQL)
+        UPDATE items
+        SET qty = #{qi(left)},
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+        WHERE id = #{qi(item["id"])}
+        RETURNING id
+      SQL
+      puts "took #{qty}   ##{item["id"]} #{item["name"]}   now x#{left}   #{plain_place(item)}"
+    end
+  end
+
+  def cmd_rm(rest)
+    rest = rest.strip
+    if rest =~ /\Aplace\s+(.+)\z/i
+      place = resolve_place_one($1)
+      n = Integer(one("SELECT count(*) AS n FROM items WHERE place_id = #{qi(place["id"])}")["n"])
+      if n > 0
+        word = n == 1 ? "item" : "items"
+        raise EzError, "#{place["name"]} still has #{n} #{word}. move or rm them first"
+      end
+      one("DELETE FROM places WHERE id = #{qi(place["id"])} RETURNING id")
+      puts "removed place #{plain_place(place)}"
+      return
+    end
+    raise EzError, "rm what? example: rm #3" if rest.empty?
+    item = resolve_item(rest)
+    delete_item(item["id"])
+    puts "removed ##{item["id"]} #{item["name"]} from #{plain_place(item)}"
+  end
+
+  def cmd_qty(rest)
+    unless rest =~ /\A(.+?)\s+(\d+)\s*\z/
+      raise EzError, "use: qty #3 5"
+    end
+    item = resolve_item($1.strip)
+    n = check_qty(Integer($2))
+    one(<<~SQL)
+      UPDATE items
+      SET qty = #{qi(n)},
+          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+      WHERE id = #{qi(item["id"])}
+      RETURNING id
+    SQL
+    full = item_by_id(item["id"])
+    puts "##{full["id"]}  #{full["name"]}  x#{full["qty"]}   #{plain_place(full)}"
+  end
+
+  def cmd_note(rest)
+    rest = rest.strip
+    if rest =~ /\Aplace\s+(.+)\z/i
+      body = $1.strip
+      unless body =~ /\A(.+?):\s*(.*)\z/
+        raise EzError, "use: note place blue box: top shelf"
+      end
+      place = resolve_place_one($1)
+      text = clean_note($2)
+      row = set_place(place["id"], "notes" => text)
+      puts header_for_place(row)
+      return
+    end
+    spec, text = split_note_target(rest)
+    item = resolve_item(spec)
+    text = clean_note(text)
+    one(<<~SQL)
+      UPDATE items
+      SET notes = #{q(text)},
+          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+      WHERE id = #{qi(item["id"])}
+      RETURNING id
+    SQL
+    full = item_by_id(item["id"])
+    shown = full["notes"].to_s.empty? ? "(note cleared)" : full["notes"]
+    puts "##{full["id"]}  #{full["name"]}   #{shown}"
+  end
+
+  def cmd_rename(rest)
+    if rest =~ /\Aplace\s+(.+)\z/i
+      rename_place($1)
+    else
+      rename_item(rest)
+    end
+  end
+
+  def cmd_path(_rest)
+    puts @path
+  end
+
+  def cmd_help(_rest)
+    puts <<~HELP
+      EZ Organizer #{VERSION} — where you put things
+
+      Open EZ Organizer.app, or run ./ez. The screen is white on black.
+
+        1  Search
+        2  Create location
+        3  Add items to a location
+        4  Remove or move items
+        5  Remove or edit locations
+        esc cancels and returns to the menu
+        ctrl + and ctrl - change the text and window size
+        You can also drag the window, or use command + and command -
+        6  Settings, to share this database, check for updates, or read About
+
+      One-off commands still work: ./ez find hdmi
+
+      Put something away
+        put hdmi cable in blue box
+        put 4 usb-c cable in desk drawer @ office note spares
+        put extension cord -> garage shelf
+
+      Label a box or drawer
+        label blue box color blue area garage
+        label desk drawer kind drawer color white area office note top left
+
+      Look it up
+        find hdmi
+        where is the ethernet cable
+        ls
+        ls blue box
+        places
+        places office
+
+      Change something
+        move #3 to red drawer
+        take 1 #3
+        rm #3
+        qty #3 5
+        note #3 6 foot
+        note place blue box: top shelf
+        rename #3 to HDMI 2.1 cable
+        rename place blue box to cable box
+        rm place red drawer
+
+      #numbers pick one exact item. The same name in the same place
+      adds to the quantity. @ area tells two same-named places apart.
+      Colors: #{ANSI.keys.join(", ")}
+
+      Data file
+        #{@path}
+        path            print that path
+        EZ_DB=file      use a different file
+    HELP
+  end
+
+  def cmd_quit(_rest)
+    raise EzQuit
+  end
+
+  # --- storage -----------------------------------------------------------
+
+  def migrate
+    exec(<<~SQL)
+      CREATE TABLE IF NOT EXISTS places (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'box',
+        color TEXT NOT NULL DEFAULT '',
+        area TEXT NOT NULL DEFAULT '',
+        notes TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+        UNIQUE (name COLLATE NOCASE, area COLLATE NOCASE)
+      );
+      CREATE TABLE IF NOT EXISTS items (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        place_id INTEGER NOT NULL REFERENCES places(id) ON DELETE RESTRICT,
+        qty INTEGER NOT NULL DEFAULT 1 CHECK (qty >= 1),
+        notes TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+        UNIQUE (name COLLATE NOCASE, place_id)
+      );
+      CREATE INDEX IF NOT EXISTS items_place_id ON items(place_id);
+    SQL
+  end
+
+  def ensure_place(spec)
+    name, area = split_area(spec)
+    name = clean_name(unquote(name), "place")
+    if area
+      area = clean_name(area, "area")
+      exact = places_exact(name, area)
+      return [exact[0], false] if exact[0]
+      named = places_named(name)
+      if named.size == 1 && named[0]["area"].to_s.empty?
+        return [set_place(named[0]["id"], "area" => area), false]
+      end
+      return [create_place(name, area, {}), true]
+    end
+    named = places_named(name)
+    return [named[0], false] if named.size == 1
+    raise ambiguous_places(named) if named.size > 1
+    [create_place(name, "", {}), true]
+  end
+
+  def create_place(name, area, attrs)
+    kind = attrs["kind"] || infer_kind(name)
+    validate_kind(kind)
+    color = attrs.key?("color") ? canon_color(attrs["color"]) : infer_color(name)
+    notes = clean_note(attrs["notes"].to_s)
+    one(<<~SQL)
+      INSERT INTO places(name, kind, color, area, notes)
+      VALUES(#{q(name)}, #{q(kind)}, #{q(color)}, #{q(area)}, #{q(notes)})
+      RETURNING id, name, kind, color, area, notes
+    SQL
+  end
+
+  def set_place(id, attrs)
+    sets = []
+    if attrs.key?("name")
+      sets << "name = #{q(clean_name(attrs["name"], "place name"))}"
+    end
+    if attrs.key?("kind")
+      validate_kind(attrs["kind"])
+      sets << "kind = #{q(attrs["kind"])}"
+    end
+    if attrs.key?("color")
+      sets << "color = #{q(canon_color(attrs["color"]))}"
+    end
+    if attrs.key?("area")
+      area = attrs["area"].to_s.strip
+      area = clean_name(area, "area") unless area.empty?
+      sets << "area = #{q(area)}"
+    end
+    if attrs.key?("notes")
+      sets << "notes = #{q(clean_note(attrs["notes"]))}"
+    end
+    return nil if sets.empty?
+    one(<<~SQL)
+      UPDATE places SET #{sets.join(", ")}
+      WHERE id = #{qi(id)}
+      RETURNING id, name, kind, color, area, notes
+    SQL
+  end
+
+  def upsert_item(name, place_id, qty, note)
+    existing = query_rows(<<~SQL).first
+      SELECT id, qty FROM items
+      WHERE place_id = #{qi(place_id)} AND name = #{q(name)} COLLATE NOCASE
+    SQL
+    if existing
+      row = one(<<~SQL)
+        UPDATE items
+        SET qty = qty + #{qi(qty)},
+            notes = CASE WHEN #{q(note)} <> '' THEN #{q(note)} ELSE notes END,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+        WHERE id = #{qi(existing["id"])}
+        RETURNING id, qty
+      SQL
+      [row, Integer(existing["qty"])]
+    else
+      row = one(<<~SQL)
+        INSERT INTO items(name, place_id, qty, notes)
+        VALUES(#{q(name)}, #{qi(place_id)}, #{qi(qty)}, #{q(note)})
+        RETURNING id, qty
+      SQL
+      [row, nil]
+    end
+  end
+
+  def move_item(item, dest_id)
+    id = Integer(item["id"])
+    name = item["name"]
+    rows = query_rows(<<~SQL)
+      BEGIN IMMEDIATE;
+      UPDATE items
+      SET qty = qty + #{qi(item["qty"])},
+          notes = CASE WHEN notes <> '' THEN notes ELSE #{q(item["notes"].to_s)} END,
+          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+      WHERE place_id = #{qi(dest_id)}
+        AND id <> #{qi(id)}
+        AND name = #{q(name)} COLLATE NOCASE;
+      DELETE FROM items
+      WHERE id = #{qi(id)}
+        AND EXISTS (
+          SELECT 1 FROM items AS dest
+          WHERE dest.place_id = #{qi(dest_id)}
+            AND dest.id <> #{qi(id)}
+            AND dest.name = #{q(name)} COLLATE NOCASE
+        );
+      UPDATE items
+      SET place_id = #{qi(dest_id)},
+          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+      WHERE id = #{qi(id)};
+      SELECT id, name, qty
+      FROM items
+      WHERE id = #{qi(id)}
+         OR (place_id = #{qi(dest_id)} AND name = #{q(name)} COLLATE NOCASE);
+      COMMIT;
+    SQL
+    raise EzError, "that item is already gone" if rows.length != 1
+    rows[0]
+  end
+
+  def delete_item(id)
+    one("DELETE FROM items WHERE id = #{qi(id)} RETURNING id")
+  end
+
+  def item_by_id(id)
+    rows = items_where("i.id = #{qi(id)}")
+    raise EzError, "that item is already gone" if rows.empty?
+    rows[0]
+  end
+
+  def items_where(cond)
+    query_rows(<<~SQL)
+      SELECT i.id AS id, i.name AS name, i.qty AS qty, i.notes AS notes,
+             i.place_id AS place_id,
+             p.name AS place_name, p.kind AS kind, p.color AS color,
+             p.area AS area, p.notes AS place_notes
+      FROM items i
+      JOIN places p ON p.id = i.place_id
+      WHERE #{cond}
+      ORDER BY #{ITEM_ORDER}
+    SQL
+  end
+
+  def all_places
+    query_rows("SELECT id, name, kind, color, area, notes FROM places ORDER BY #{PLACE_ORDER}")
+  end
+
+  def places_named(name)
+    query_rows(<<~SQL)
+      SELECT id, name, kind, color, area, notes FROM places
+      WHERE name = #{q(name)} COLLATE NOCASE
+      ORDER BY #{PLACE_ORDER}
+    SQL
+  end
+
+  def places_exact(name, area)
+    query_rows(<<~SQL)
+      SELECT id, name, kind, color, area, notes FROM places
+      WHERE name = #{q(name)} COLLATE NOCASE
+        AND area = #{q(area)} COLLATE NOCASE
+    SQL
+  end
+
+  def match_places(spec)
+    name, area = split_area(spec.strip)
+    name = unquote(name).strip
+    raise EzError, "which place?" if name.empty?
+    if area
+      area = area.strip
+      exact = places_exact(name, area)
+      return exact unless exact.empty?
+      return []
+    end
+    exact = places_named(name)
+    return exact unless exact.empty?
+    query_rows(<<~SQL)
+      SELECT id, name, kind, color, area, notes FROM places
+      WHERE instr(lower(name || ' ' || kind || ' ' || color || ' ' || area || ' ' || notes), #{q(name.downcase)}) > 0
+      ORDER BY #{PLACE_ORDER}
+    SQL
+  end
+
+  def resolve_place_one(spec)
+    matches = match_places(spec)
+    return matches[0] if matches.size == 1
+    raise EzError, "no place matching \"#{spec.strip}\"" if matches.empty?
+    raise ambiguous_places(matches)
+  end
+
+  def resolve_item(spec)
+    spec = unquote(spec).strip
+    raise EzError, "which item?" if spec.empty?
+    if spec =~ /\A#(\d+)\z/
+      rows = items_where("i.id = #{qi($1)}")
+      raise EzError, "no item ##{$1}" if rows.empty?
+      return rows[0]
+    end
+    exact = items_where("i.name = #{q(spec)} COLLATE NOCASE")
+    return exact[0] if exact.size == 1
+    raise ambiguous_items(exact) if exact.size > 1
+    partial = items_where("instr(lower(i.name), #{q(spec.downcase)}) > 0")
+    return partial[0] if partial.size == 1
+    raise EzError, "no item matching \"#{spec}\"" if partial.empty?
+    raise ambiguous_items(partial)
+  end
+
+  # --- parsing -----------------------------------------------------------
+
+  def leading_qty(rest, default_qty)
+    if rest =~ /\A(\d+)x\s+(\S.*)\z/i
+      [check_qty(Integer($1)), $2]
+    elsif rest =~ /\A(\d+)\s+(\S.*)\z/
+      [check_qty(Integer($1)), $2]
+    else
+      [default_qty, rest.to_s]
+    end
+  end
+
+  def leading_qty_optional(rest)
+    if rest =~ /\A(\d+)x\s+(\S.*)\z/i || rest =~ /\A(\d+)\s+(\S.*)\z/
+      [check_qty(Integer($1)), $2.strip]
+    else
+      [nil, rest.to_s.strip]
+    end
+  end
+
+  # First unquoted "->" or " word " separator. Returns [left, right, which].
+  def split_sep(s, word)
+    s = s.to_s
+    i = 0
+    quote = false
+    while i < s.length
+      ch = s[i]
+      if ch == "\""
+        quote = !quote
+        i += 1
+        next
+      end
+      unless quote
+        if s[i, 2] == "->"
+          return [s[0, i], s[(i + 2)..-1].to_s, "->"]
+        end
+        rest = s[i..-1]
+        if (m = rest.match(/\A\s+#{Regexp.escape(word)}\s+/i))
+          return [s[0, i], s[(i + m[0].length)..-1].to_s, word]
+        end
+      end
+      i += 1
+    end
+    nil
+  end
+
+  def split_note(place)
+    place = place.to_s
+    if (i = rindex_unquoted(place, " :: "))
+      return [place[0, i], place[(i + 4)..-1].to_s]
+    end
+    last_begin = nil
+    last_end = nil
+    offset = 0
+    while offset < place.length && (m = place[offset..-1].match(/\s+note\s+/i))
+      last_begin = offset + m.begin(0)
+      last_end = offset + m.end(0)
+      offset = last_end
+    end
+    return [place, ""] unless last_begin
+    [place[0, last_begin], place[last_end..-1].to_s]
+  end
+
+  def rindex_unquoted(s, token)
+    quote = false
+    last = nil
+    i = 0
+    while i < s.length
+      if s[i] == "\""
+        quote = !quote
+        i += 1
+        next
+      end
+      unless quote
+        if s[i, token.length] == token
+          last = i
+          i += token.length
+          next
+        end
+      end
+      i += 1
+    end
+    last
+  end
+
+  def split_area(spec)
+    spec = spec.to_s.strip
+    if (i = rindex_unquoted(spec, " @ "))
+      [spec[0, i].strip, spec[(i + 3)..-1].to_s.strip]
+    else
+      [spec, nil]
+    end
+  end
+
+  def split_note_target(rest)
+    if rest =~ /\A(#\d+)\s*(.*)\z/
+      [$1, $2.to_s.strip]
+    elsif rest =~ /\A(.+?):\s*(.*)\z/
+      [$1.strip, $2.to_s]
+    else
+      raise EzError, "use: note #3 6 foot"
+    end
+  end
+
+  def parse_place_args(rest)
+    rest = rest.to_s.strip
+    raise EzError, "use: label NAME color blue area garage kind drawer" if rest.empty?
+    if rest[0] == "\""
+      name, rest = take_quoted(rest)
+      extra, attrs = split_attrs(rest)
+      name = "#{name} #{extra}".strip unless extra.empty?
+    else
+      name, attrs = split_attrs(rest)
+    end
+    name, area = split_area(name)
+    attrs = attrs.dup
+    attrs["area"] = area if area && !(attrs["area"] && !attrs["area"].empty?)
+    [name.strip, attrs]
+  end
+
+  def split_attrs(spec)
+    spec = spec.to_s
+    matches = []
+    spec.to_enum(:scan, /\b(color|area|kind|note)\b/i).each do
+      m = Regexp.last_match
+      matches << [m.begin(0), m.end(0), m[1].downcase]
+    end
+    return [spec.strip, {}] if matches.empty?
+    name = spec[0, matches[0][0]].strip
+    attrs = {}
+    matches.each_with_index do |(_b, e, key), i|
+      nxt = matches[i + 1]
+      value_end = nxt ? nxt[0] : spec.length
+      attrs[key] = spec[e, value_end - e].strip
+    end
+    [name, attrs]
+  end
+
+  def take_quoted(s)
+    buf = String.new
+    i = 1
+    while i < s.length
+      if s[i] == "\""
+        return [buf, s[(i + 1)..-1].to_s.strip]
+      end
+      buf << s[i]
+      i += 1
+    end
+    raise EzError, "missing a closing quote"
+  end
+
+  def unquote(s)
+    s = s.to_s.strip
+    if s.length >= 2 && s[0] == "\"" && s[-1] == "\""
+      s[1..-2].strip
+    else
+      s
+    end
+  end
+
+  def normalize_place_attrs(attrs)
+    out = {}
+    out["color"] = attrs["color"] if attrs.key?("color")
+    out["area"] = attrs["area"] if attrs.key?("area")
+    if attrs.key?("kind")
+      kind = attrs["kind"].to_s.strip.downcase
+      raise EzError, "use: kind #{KINDS.join("|")}" if kind.empty?
+      out["kind"] = kind
+    end
+    out["notes"] = attrs["note"] if attrs.key?("note")
+    out
+  end
+
+  def find_tokens(rest)
+    stop = %w[is the a an my some]
+    rest.to_s.downcase.split(/\s+/).reject { |t| t.empty? || stop.include?(t) }
+  end
+
+  def rename_item(rest)
+    parts = split_sep(rest, "to")
+    raise EzError, "use: rename #3 to NEW NAME" unless parts
+    spec, neu, = parts
+    item = resolve_item(unquote(spec))
+    neu = clean_name(unquote(neu), "name")
+    one(<<~SQL)
+      UPDATE items
+      SET name = #{q(neu)},
+          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+      WHERE id = #{qi(item["id"])}
+      RETURNING id
+    SQL
+    full = item_by_id(item["id"])
+    puts "##{full["id"]}  #{full["name"]}   #{plain_place(full)}"
+  end
+
+  def rename_place(rest)
+    parts = split_sep(rest, "to")
+    raise EzError, "use: rename place OLD to NEW" unless parts
+    spec, neu, = parts
+    place = resolve_place_one(unquote(spec))
+    neu = clean_name(unquote(neu), "name")
+    row = set_place(place["id"], "name" => neu)
+    puts header_for_place(row)
+  end
+
+  def infer_kind(name)
+    last = name.to_s.split(/\s+/).last.to_s.downcase
+    KINDS.include?(last) ? last : "box"
+  end
+
+  def infer_color(name)
+    first = name.to_s.split(/\s+/, 2)[0].to_s.downcase
+    first = "gray" if first == "grey"
+    ANSI.key?(first) ? first : ""
+  end
+
+  def validate_kind(kind)
+    return if KINDS.include?(kind.to_s)
+    raise EzError, "kind should be one of: #{KINDS.join(", ")}"
+  end
+
+  def canon_color(c)
+    c = c.to_s.strip.downcase
+    return "" if c.empty? || %w[none clear off -].include?(c)
+    c = "gray" if c == "grey"
+    raise EzError, "color name is too long" if c.length > 32
+    c
+  end
+
+  def clean_name(s, label)
+    s = s.to_s.strip
+    raise EzError, "#{label} is empty" if s.empty?
+    raise EzError, "#{label} can't include a newline" if s =~ /[\r\n]/
+    raise EzError, "#{label} is too long" if s.length > 200
+    s
+  end
+
+  def clean_note(s)
+    s = s.to_s.strip
+    raise EzError, "note can't include a newline" if s =~ /[\r\n]/
+    raise EzError, "note is too long" if s.length > 500
+    s
+  end
+
+  def check_qty(n)
+    raise EzError, "quantity has to be at least 1" if n < 1
+    raise EzError, "quantity is too large" if n > 1_000_000
+    n
+  end
+
+  def ambiguous_items(rows)
+    lines = rows.map { |r| "  ##{r["id"]}  #{r["name"]}  →  #{plain_place(r)}" }
+    EzError.new("which one?\n#{lines.join("\n")}\nuse the #number")
+  end
+
+  def ambiguous_places(rows)
+    lines = rows.map { |r| "  #{plain_place(r)}" }
+    EzError.new("which place?\n#{lines.join("\n")}\nadd @ area, for example #{rows[0]["name"]} @ garage")
+  end
+
+  # --- presentation ------------------------------------------------------
+
+  def print_items(rows, footer: false)
+    first = true
+    rows.chunk { |r| r["place_id"] }.each do |_, group|
+      puts unless first
+      first = false
+      puts place_header(group[0])
+      print_item_lines(group)
+    end
+    return unless footer
+    pieces = rows.inject(0) { |sum, r| sum + Integer(r["qty"]) }
+    puts dim(count_phrase(rows.length, pieces))
+  end
+
+  def print_place_contents(places, rows)
+    grouped = {}
+    rows.each { |r| (grouped[Integer(r["place_id"])] ||= []) << r }
+    places.each_with_index do |place, idx|
+      puts if idx > 0
+      items = grouped[Integer(place["id"])] || []
+      puts header_for_place(place)
+      if items.empty?
+        puts "  (empty)"
+      else
+        print_item_lines(items)
+      end
+    end
+  end
+
+  def print_item_lines(items)
+    width = items.map { |i| i["name"].to_s.length }.max
+    width = 20 if width < 20
+    width = 42 if width > 42
+    items.each do |i|
+      name = clip(i["name"], width)
+      gap = " " * (width - name.length)
+      note = i["notes"].to_s
+      note_s = note.empty? ? "" : dim("   #{note}")
+      puts "  ##{i["id"].to_s.ljust(4)} #{name}#{gap}   x#{i["qty"]}#{note_s}"
+    end
+  end
+
+  def print_place_table(rows)
+    width = rows.map { |r| r["name"].to_s.length }.max
+    width = 16 if width < 16
+    width = 32 if width > 32
+    rows.each do |r|
+      name = clip(r["name"], width)
+      gap = " " * (width - name.length)
+      meta = place_meta(r["kind"], r["color"], r["area"], r["notes"])
+      count = count_phrase(r["n"], r["pieces"])
+      puts "#{swatch(r["color"])}#{name}#{gap}   #{dim(meta)}   #{count}"
+    end
+  end
+
+  def place_header(r)
+    name = r["place_name"] || r["name"]
+    meta = place_meta(r["kind"], r["color"], r["area"], r["place_notes"] || r["notes"])
+    line = "#{swatch(r["color"])}#{name}"
+    line += dim("   #{meta}") unless meta.empty?
+    line
+  end
+
+  def header_for_place(p)
+    place_header(
+      "place_name" => p["name"],
+      "kind" => p["kind"],
+      "color" => p["color"],
+      "area" => p["area"],
+      "place_notes" => p["notes"]
+    )
+  end
+
+  def place_meta(kind, color, area, notes)
+    bits = []
+    bits << kind.to_s unless kind.to_s.empty?
+    bits << color.to_s unless color.to_s.empty?
+    bits << area.to_s unless area.to_s.empty?
+    bits << notes.to_s unless notes.to_s.empty?
+    bits.join(" · ")
+  end
+
+  def assignment(item, extras)
+    bits = []
+    bits << item["notes"] unless item["notes"].to_s.empty?
+    extras.each { |extra| bits << extra }
+    tail = bits.empty? ? "" : "   #{bits.join("   ")}"
+    "##{item["id"]}  #{item["name"]}  x#{item["qty"]}  →  #{swatch(item["color"], reserve: false)}#{plain_place(item)}#{tail}"
+  end
+
+  def plain_place(r)
+    name = (r["place_name"] || r["name"]).to_s
+    area = r["area"].to_s
+    area.empty? ? name : "#{name} @ #{area}"
+  end
+
+  def count_phrase(n, pieces)
+    n = Integer(n)
+    pieces = Integer(pieces)
+    left = n == 1 ? "1 item" : "#{n} items"
+    return left if pieces == n
+    "#{left}, #{pieces} pieces"
+  end
+
+  def swatch(color, reserve: true)
+    code = ANSI[color.to_s]
+    if @color && code
+      "\e[#{code}m●#{reset_code} "
+    elsif reserve
+      "  "
+    else
+      ""
+    end
+  end
+
+  def dim(s)
+    return s.to_s if @screen_theme || !@color
+    "\e[2m#{s}\e[0m"
+  end
+
+  def reset_code
+    @screen_theme ? "\e[0m\e[40;97m" : "\e[0m"
+  end
+
+  def clip(s, width)
+    s = s.to_s
+    return s if s.length <= width
+    return s[0, width] if width < 3
+    s[0, width - 3] + "..."
+  end
+
+  def repl
+    if STDIN.tty? && STDOUT.tty? && ENV["EZ_PLAIN"].to_s.empty?
+      screen_loop
+    else
+      plain_repl
+    end
+  end
+
+  def plain_repl
+    greet if STDIN.tty?
+    setup_line_editor if STDIN.tty?
+    loop do
+      line = read_line("ez> ")
+      break if line.nil?
+      if line.strip.empty?
+        drop_blank_history if STDIN.tty?
+        next
+      end
+      begin
+        dispatch(line)
+      rescue EzQuit
+        break
+      rescue EzError => e
+        warn_error(e)
+      rescue Interrupt
+        puts
+      end
+    end
+    save_history if STDIN.tty?
+    puts if STDIN.tty?
+  end
+
+  def screen_loop
+    setup_line_editor
+    enter_screen
+    try_saved_connection
+    @status = @boot_status || "Choose 1 to 6."
+    @view = home_view
+    draw_screen
+    offer_update(manual: false)
+    @status = @update_status if @update_status
+    begin
+      loop do
+        @view = home_view
+        draw_screen
+        begin
+          line = read_line("> ")
+        rescue EzCancel
+          next
+        end
+        break if line.nil?
+        choice = line.strip
+        if choice.empty?
+          drop_blank_history
+          next
+        end
+        begin
+          case choice.downcase
+          when "1" then flow_search
+          when "2" then flow_create_location
+          when "3" then flow_add_items
+          when "4" then flow_remove_or_move
+          when "5" then flow_locations
+          when "6" then flow_settings
+          when "u", "update" then open_offered_update
+          when "q", "quit", "exit"
+            break
+          else
+            @status = "Choose 1 to 6, or q."
+          end
+        rescue EzCancel
+          @status = "Cancelled."
+        rescue EzError => e
+          @status = e.message.to_s.lines.first.to_s
+        rescue Interrupt
+          @status = "Cancelled."
+        end
+      end
+    ensure
+      stop_share
+      leave_screen
+      save_history
+    end
+  end
+
+  def home_view
+    lines = [
+      "",
+      "  1  Search",
+      "  2  Create location",
+      "  3  Add items to a location",
+      "  4  Remove or move items",
+      "  5  Remove or edit locations",
+      "  6  Settings"
+    ]
+    if @connected
+      lines << ""
+      lines << "  Using the database on #{@remote_host}"
+    elsif @sharing
+      lines << ""
+      lines << "  Sharing at #{lan_address}:#{SHARE_PORT}"
+    end
+    if @update_version
+      lines << ""
+      lines << "  Update #{@update_version} is available. Press u."
+    end
+    places = places_with_counts
+    unless places.empty?
+      lines << ""
+      lines << "  Locations"
+      places.each do |place|
+        lines << "  #{plain_place(place)}   #{count_phrase(place["n"], place["pieces"])}"
+      end
+    end
+    lines.join("\n")
+  end
+
+  def flow_search
+    query = prompt_for("Search\n\nWhat are you looking for?")
+    return if query.nil? || query.empty?
+    rows = search_items(query)
+    if rows.empty?
+      @status = "Nothing found for \"#{query}\"."
+      return
+    end
+    prompt_for("Search\n\n#{format_items(rows)}\n\nPress Enter to go back.")
+  end
+
+  def flow_create_location
+    name = prompt_for("Create location\n\nLabel, for example Box 1 or Dresser Drawer.")
+    return if name.nil? || name.empty?
+    place, created = ensure_place(name)
+    if created
+      @status = "Created #{plain_place(place)}."
+    else
+      @status = "#{plain_place(place)} already exists."
+    end
+  end
+
+  def flow_add_items
+    place = pick_place("Add items\n\nWhich location?")
+    return unless place
+    label = plain_place(place)
+    item = prompt_for("Add items\n\n#{label}\n\nWhat are you adding to this location?")
+    return if item.nil? || item.empty?
+    item = clean_name(item, "item")
+    error = nil
+    qty = nil
+    loop do
+      answer = prompt_for("Add items\n\n#{label}\n\n#{item}\n\nHow many?", error)
+      return if answer.nil? || answer.empty?
+      if answer =~ /\A\d+\z/
+        begin
+          qty = check_qty(Integer(answer))
+          break
+        rescue EzError
+          error = "Enter a number, at least 1."
+          next
+        end
+      end
+      error = "Enter a number, at least 1."
+    end
+    unless ask_yes_no("Add items\n\n#{qty} #{item} in #{label}\n\nSave? y or n")
+      @status = "Not saved."
+      return
+    end
+    upsert_item(item, place["id"], qty, "")
+    @status = "Saved #{qty} #{item} in #{label}."
+  end
+
+  def flow_remove_or_move
+    query = prompt_for("Remove or move\n\nWhich items?")
+    return if query.nil? || query.empty?
+    rows = search_items(query)
+    if rows.empty?
+      @status = "Nothing found for \"#{query}\"."
+      return
+    end
+    list = format_items(rows)
+    error = nil
+    choice = nil
+    loop do
+      choice = prompt_for("Remove or move\n\n#{list}\n\n1  Remove\n2  Move", error)
+      return if choice.nil? || choice.empty?
+      break if choice == "1" || choice == "2"
+      error = "Choose 1 to remove or 2 to move."
+    end
+    if choice == "1"
+      rows.each { |row| delete_item(row["id"]) }
+      word = rows.length == 1 ? "item" : "items"
+      @status = "Removed #{rows.length} #{word}."
+      return
+    end
+    dest = pick_place("Move\n\n#{list}\n\nWhich location are you moving them to?")
+    return unless dest
+    moved = 0
+    rows.each do |row|
+      begin
+        item = item_by_id(row["id"])
+      rescue EzError
+        next
+      end
+      next if Integer(item["place_id"]) == Integer(dest["id"])
+      move_item(item, Integer(dest["id"]))
+      moved += 1
+    end
+    if moved == 0
+      @status = "Already in #{plain_place(dest)}."
+    else
+      @status = "Moved to #{plain_place(dest)}."
+    end
+  end
+
+  def flow_locations
+    place = pick_place("Remove or edit locations\n\nWhich location?")
+    return unless place
+    label = plain_place(place)
+    error = nil
+    choice = nil
+    loop do
+      choice = prompt_for("#{label}\n\n1  Remove\n2  Rename", error)
+      return if choice.nil? || choice.empty?
+      break if choice == "1" || choice == "2"
+      error = "Choose 1 to remove or 2 to rename."
+    end
+    if choice == "1"
+      n = Integer(one("SELECT count(*) AS n FROM items WHERE place_id = #{qi(place["id"])}")["n"])
+      if n > 0
+        word = n == 1 ? "item" : "items"
+        @status = "#{place["name"]} still has #{n} #{word}. Remove those first."
+        return
+      end
+      one("DELETE FROM places WHERE id = #{qi(place["id"])} RETURNING id")
+      @status = "Removed #{place["name"]}."
+      return
+    end
+    name = prompt_for("Rename #{place["name"]}\n\nNew name")
+    return if name.nil? || name.empty?
+    set_place(place["id"], "name" => name)
+    @status = "Renamed to #{name}."
+  end
+
+  def pick_place(heading)
+    places = places_with_counts
+    if places.empty?
+      @status = "No locations yet. Choose 2 to create one."
+      return nil
+    end
+    error = nil
+    loop do
+      lines = [heading, ""]
+      places.each_with_index do |place, index|
+        lines << "  #{index + 1}  #{plain_place(place)}   #{count_phrase(place["n"], place["pieces"])}"
+      end
+      lines << ""
+      lines << "Enter goes back."
+      answer = prompt_for(lines.join("\n"), error)
+      return nil if answer.nil? || answer.empty?
+      number = Integer(answer) rescue nil
+      return places[number - 1] if number && number >= 1 && number <= places.length
+      error = "Choose a number from 1 to #{places.length}."
+    end
+  end
+
+  def ask_yes_no(body)
+    error = nil
+    loop do
+      answer = prompt_for(body, error)
+      return false if answer.nil? || answer.empty?
+      return true if answer =~ /\Ay(es)?\z/i
+      return false if answer =~ /\An(o)?\z/i
+      error = "Type y or n."
+    end
+  end
+
+  def prompt_for(body, error = nil)
+    @view = body
+    @status = error.to_s
+    draw_screen
+    line = read_line("> ")
+    return nil if line.nil?
+    text = line.strip
+    drop_blank_history if text.empty?
+    text
+  rescue Interrupt
+    nil
+  end
+
+  def search_items(rest)
+    tokens = find_tokens(rest)
+    return [] if tokens.empty?
+    if tokens.length == 1 && tokens[0] =~ /\A#(\d+)\z/
+      return items_where("i.id = #{qi($1)}")
+    end
+    hay = "lower(i.name || ' ' || i.notes || ' ' || p.name || ' ' || p.color || ' ' || p.area)"
+    cond = tokens.map { |token| "instr(#{hay}, #{q(token)}) > 0" }.join(" AND ")
+    items_where(cond)
+  end
+
+  def format_items(rows)
+    capture_stdout { print_items(rows, footer: true) }.strip
+  end
+
+  def places_with_counts
+    query_rows(<<~SQL)
+      SELECT p.id, p.name, p.kind, p.color, p.area, p.notes,
+             count(i.id) AS n,
+             ifnull(sum(i.qty), 0) AS pieces
+      FROM places p
+      LEFT JOIN items i ON i.place_id = p.id
+      GROUP BY p.id
+      ORDER BY CASE WHEN p.area = '' THEN 1 ELSE 0 END,
+               p.area COLLATE NOCASE, p.name COLLATE NOCASE, p.id
+    SQL
+  end
+
+  def capture_stdout
+    previous = $stdout
+    buffer = StringIO.new
+    $stdout = buffer
+    begin
+      yield
+    ensure
+      $stdout = previous
+    end
+    buffer.string
+  end
+
+  def enter_screen
+    @screen_theme = true
+    @winch = false
+    @adjusting = false
+    @entry_prompt = nil
+    @entry_buffer = ""
+    enable_windows_console if windows?
+    if Signal.list["WINCH"]
+      @previous_winch = trap("WINCH") { @winch = true }
+    end
+    print "\e[?1049h\e]0;EZ Organizer\a\e[40;97m\e[2J\e[H"
+    STDOUT.flush
+  end
+
+  def leave_screen
+    trap("WINCH", @previous_winch || "DEFAULT") if Signal.list["WINCH"]
+    @screen_theme = false
+    @entry_prompt = nil
+    print "\e[0m\e[?1049l\e[?25h"
+    STDOUT.flush
+  end
+
+  def draw_screen
+    rows, cols = terminal_size
+    print "\e[?25l\e[40;97m\e[H\e[2J"
+    left = " EZ Organizer"
+    right = screen_summary
+    pad = cols - visible_length(left) - visible_length(right)
+    pad = 1 if pad < 1
+    paint_line(left + (" " * pad) + right, cols)
+    paint_line(" q quit    esc cancels    ctrl + bigger    ctrl - smaller", cols)
+    body_rows = rows - 4
+    body_rows = 1 if body_rows < 1
+    raw = @view.to_s.gsub(/\r\n?/, "\n").split("\n")
+    raw = [""] if raw.empty?
+    shown = []
+    raw.each do |line|
+      break if shown.length >= body_rows
+      shown << line
+    end
+    shown[-1] = "... more" if raw.length > shown.length && !shown.empty?
+    shown.each { |line| paint_line(line, cols) }
+    (body_rows - shown.length).times { paint_line("", cols) }
+    paint_line(@status.to_s, cols)
+    print "\e[?25h"
+    STDOUT.flush
+  end
+
+  def paint_line(text, cols)
+    text = clip_visible(text.to_s, cols)
+    gap = cols - visible_length(text)
+    gap = 0 if gap < 0
+    puts text + (" " * gap)
+  end
+
+  def screen_summary
+    row = one(<<~SQL)
+      SELECT
+        (SELECT count(*) FROM places) AS places,
+        (SELECT count(*) FROM items) AS items,
+        (SELECT ifnull(sum(qty), 0) FROM items) AS pieces
+    SQL
+    items = Integer(row["items"])
+    return "empty " if items == 0
+    places = Integer(row["places"])
+    word = places == 1 ? "place" : "places"
+    "#{count_phrase(items, row["pieces"])} in #{places} #{word} "
+  rescue EzError
+    ""
+  end
+
+  def terminal_size
+    require "io/console"
+    if STDOUT.tty? && STDOUT.respond_to?(:winsize)
+      rows, cols = STDOUT.winsize
+      rows = 24 if rows.nil? || rows <= 0
+      cols = 80 if cols.nil? || cols <= 0
+      rows = 8 if rows < 8
+      cols = 20 if cols < 20
+      return [rows, cols]
+    end
+    [24, 80]
+  rescue StandardError
+    [24, 80]
+  end
+
+  def visible_length(text)
+    clip_visible(text.to_s, 10_000).gsub(/\e\[[0-9;]*[A-Za-z]/, "").length
+  end
+
+  def clip_visible(text, cols)
+    s = text.to_s
+    return "" if cols < 1
+    out = String.new
+    visible = 0
+    i = 0
+    while i < s.length
+      if s[i] == "\e" && s[i + 1] == "["
+        j = i + 2
+        j += 1 while j < s.length && s[j] !~ /[A-Za-z]/
+        j += 1 if j < s.length
+        out << s[i...j]
+        i = j
+        next
+      end
+      break if visible >= cols
+      out << s[i]
+      visible += 1
+      i += 1
+    end
+    if @screen_theme
+      out << "\e[0m\e[40;97m"
+    elsif s.include?("\e")
+      out << "\e[0m"
+    end
+    out
+  end
+
+  def greet
+    row = one(<<~SQL)
+      SELECT
+        (SELECT count(*) FROM places) AS places,
+        (SELECT count(*) FROM items) AS items,
+        (SELECT ifnull(sum(qty), 0) FROM items) AS pieces
+    SQL
+    items = Integer(row["items"])
+    places = Integer(row["places"])
+    if items == 0
+      puts "EZ Organizer — empty. help lists commands."
+    else
+      word = places == 1 ? "place" : "places"
+      puts "EZ Organizer — #{count_phrase(items, row["pieces"])} in #{places} #{word}. help lists commands."
+    end
+  end
+
+  def setup_line_editor
+    require "readline"
+    @history_path = File.join(@dir, "history")
+    if File.file?(@history_path)
+      File.readlines(@history_path).each do |line|
+        line = line.chomp
+        Readline::HISTORY << line unless line.empty?
+      end
+    end
+    names = COMMANDS.keys.sort.uniq
+    Readline.completion_append_character = " "
+    Readline.completion_proc = proc do |frag|
+      buf = Readline.line_buffer.to_s
+      if buf.strip =~ /\s/
+        []
+      else
+        names.grep(/\A#{Regexp.escape(frag)}/i)
+      end
+    end
+  end
+
+  def read_line(prompt)
+    if @screen_theme
+      read_line_screen(prompt)
+    elsif STDIN.tty?
+      Readline.readline(prompt, true)
+    else
+      line = STDIN.gets
+      line && line.sub(/\n\z/, "")
+    end
+  end
+
+  # A lone Esc cancels. Esc followed immediately by more keys is an arrow key.
+  def read_line_screen(prompt)
+    require "io/console"
+    require "io/wait"
+    @entry_prompt = prompt
+    @entry_buffer = String.new
+    print "\e[40;97m#{prompt}"
+    STDOUT.flush
+    STDIN.raw do
+      loop do
+        char = read_raw_char
+        return nil if char.nil?
+        case char
+        when :escape
+          raise EzCancel
+        when :ignore
+          next
+        when :zoom_in
+          apply_zoom(2)
+        when :zoom_out
+          apply_zoom(-2)
+        when :zoom_reset
+          apply_zoom(0)
+        when "\r", "\n"
+          print "\r\n"
+          STDOUT.flush
+          return @entry_buffer
+        when "\u007F", "\b"
+          next if @entry_buffer.empty?
+          @entry_buffer.chop!
+          print "\b \b"
+          STDOUT.flush
+        when "\u001F"
+          apply_zoom(-2)
+        when "\u0003"
+          raise Interrupt
+        when "\u0004"
+          return nil if @entry_buffer.empty?
+        else
+          next if char.ord < 32
+          @entry_buffer << char
+          print char
+          STDOUT.flush
+        end
+      end
+    end
+  end
+
+  def read_raw_char
+    byte = read_raw_byte
+    return nil if byte.nil?
+    if windows? && (byte.bytes == [0] || byte.bytes == [0xE0])
+      read_raw_byte
+      return :ignore
+    end
+    if byte == "\e"
+      return :escape if windows?
+      return interpret_key(read_escape_tail)
+    end
+    return byte if windows?
+    ord = byte.ord
+    return byte if ord < 128
+    extra = if ord < 0xE0
+              1
+            elsif ord < 0xF0
+              2
+            elsif ord < 0xF8
+              3
+            else
+              0
+            end
+    extra.times do
+      nxt = read_raw_byte
+      break if nxt.nil?
+      byte << nxt
+    end
+    byte.force_encoding("UTF-8")
+  end
+
+  def read_raw_byte
+    return STDIN.getch if windows?
+    loop do
+      begin
+        return STDIN.read_nonblock(1)
+      rescue IO::WaitReadable, Errno::EINTR
+        begin
+          IO.select([STDIN], nil, nil, 0.15)
+        rescue Errno::EINTR
+          nil
+        end
+        refresh_after_resize
+      rescue EOFError
+        return nil
+      end
+    end
+  end
+
+  def read_escape_tail
+    seq = String.new
+    return seq unless IO.select([STDIN], nil, nil, 0.05)
+    loop do
+      begin
+        seq << STDIN.read_nonblock(32)
+      rescue IO::WaitReadable, EOFError
+        break
+      end
+      break if seq.length > 48
+      break if seq =~ /[A-Za-z~]$/ && !IO.select([STDIN], nil, nil, 0.01)
+    end
+    seq
+  rescue IO::WaitReadable, EOFError
+    seq
+  end
+
+  def interpret_key(seq)
+    return :escape if seq.nil? || seq.empty?
+    return :zoom_in if seq =~ /27;[56];(?:43|61)/ || seq =~ /(?:43|61);[56]/
+    return :zoom_out if seq =~ /27;[56];45/ || seq =~ /45;[56]/
+    return :zoom_reset if seq =~ /27;[56];48/ || seq =~ /48;[56]/
+    :ignore
+  end
+
+  def refresh_after_resize
+    return unless @winch
+    return if @adjusting
+    @winch = false
+    redraw_entry
+  end
+
+  def redraw_entry
+    return unless @screen_theme
+    if STDIN.respond_to?(:cooked)
+      STDIN.cooked { paint_entry }
+    else
+      paint_entry
+    end
+  end
+
+  def paint_entry
+    draw_screen
+    return unless @entry_prompt
+    print "\e[40;97m#{@entry_prompt}#{@entry_buffer}"
+    STDOUT.flush
+  end
+
+  def apply_zoom(delta)
+    @adjusting = true
+    begin
+      resize_terminal_window(delta)
+    ensure
+      @winch = false
+      @adjusting = false
+    end
+    redraw_entry
+  end
+
+  def resize_terminal_window(delta)
+    app = ENV["TERM_PROGRAM"].to_s
+    return false unless ["Apple_Terminal", "iTerm.app"].include?(app)
+    delta = Integer(delta)
+    script = if app == "iTerm.app"
+               iterm_zoom_script(delta)
+             else
+               terminal_zoom_script(delta)
+             end
+    system("osascript", "-e", script, out: File::NULL, err: File::NULL)
+  end
+
+  def terminal_zoom_script(delta)
+    <<~APPLESCRIPT
+      tell application "Terminal"
+        if (count of windows) < 1 then return
+        set oldSize to font size of front window
+        set newSize to oldSize + #{delta}
+        if #{delta} is 0 then set newSize to 16
+        if newSize < 11 then set newSize to 11
+        if newSize > 34 then set newSize to 34
+        set font size of front window to newSize
+        set b to bounds of front window
+        set x1 to item 1 of b
+        set y1 to item 2 of b
+        set w to (item 3 of b) - x1
+        set h to (item 4 of b) - y1
+        if oldSize is 0 then set oldSize to newSize
+        set factor to newSize / oldSize
+        if #{delta} is 0 then set factor to 1
+        set w to round (w * factor)
+        set h to round (h * factor)
+        if w < 560 then set w to 560
+        if h < 380 then set h to 380
+        if w > 2000 then set w to 2000
+        if h > 1400 then set h to 1400
+        set bounds of front window to {x1, y1, x1 + w, y1 + h}
+      end tell
+    APPLESCRIPT
+  end
+
+  def iterm_zoom_script(delta)
+    <<~APPLESCRIPT
+      tell application "iTerm"
+        tell current window
+          set b to bounds
+          tell current session
+            set oldSize to font size
+            set newSize to oldSize + #{delta}
+            if #{delta} is 0 then set newSize to 16
+            if newSize < 11 then set newSize to 11
+            if newSize > 34 then set newSize to 34
+            set font size to newSize
+          end tell
+          set x1 to item 1 of b
+          set y1 to item 2 of b
+          set w to (item 3 of b) - x1
+          set h to (item 4 of b) - y1
+          set factor to 1.12
+          if #{delta} < 0 then set factor to 0.9
+          if #{delta} is 0 then set factor to 1
+          set w to round (w * factor)
+          set h to round (h * factor)
+          if w < 560 then set w to 560
+          if h < 380 then set h to 380
+          set bounds to {x1, y1, x1 + w, y1 + h}
+        end tell
+      end tell
+    APPLESCRIPT
+  end
+
+  def drop_blank_history
+    return unless defined?(Readline)
+    if Readline::HISTORY.length > 0 && Readline::HISTORY[-1].to_s.strip.empty?
+      Readline::HISTORY.pop
+    end
+  end
+
+  def save_history
+    return unless @history_path
+    lines = Readline::HISTORY.to_a.map(&:to_s).reject { |l| l.strip.empty? }.last(400)
+    File.write(@history_path, lines.join("\n") + (lines.empty? ? "" : "\n"))
+  rescue SystemCallError
+    nil
+  end
+
+  # --- sqlite ------------------------------------------------------------
+
+  def flow_settings
+    error = nil
+    loop do
+      choice = prompt_for(settings_text, error)
+      return if choice.nil? || choice.empty?
+      case choice
+      when "1"
+        if @sharing
+          stop_share
+          @status = "Stopped sharing."
+        else
+          begin
+            start_share
+          rescue EzError => e
+            @status = e.message
+            return
+          end
+          prompt_for(share_text + "\n\nPress Enter to go back. Sharing stays on.")
+          @status = "Sharing at #{lan_address}:#{SHARE_PORT}."
+        end
+        return
+      when "2"
+        connect_to_mac
+        return
+      when "3"
+        disconnect_remote
+        @status = "Using this Mac's database."
+        return
+      when "4"
+        prompt_for(about_text)
+        error = nil
+      when "5"
+        offer_update(manual: true)
+        @status = @update_status if @update_status
+        return
+      else
+        error = "Choose 1, 2, 3, 4, or 5."
+      end
+    end
+  end
+
+  def settings_text
+    lines = ["Settings", ""]
+    if @sharing
+      lines << "  This Mac is sharing #{lan_address} port #{SHARE_PORT}."
+      lines << "  Passphrase #{pretty_token(@share_token)}"
+      lines << ""
+      lines << "  1  Stop sharing"
+    else
+      lines << "  1  Share this database"
+    end
+    if @connected
+      lines << "  2  Connected to #{@remote_host}"
+    else
+      lines << "  2  Connect to another Mac"
+    end
+    lines << "  3  Use this Mac's database"
+    lines << "  4  About"
+    lines << "  5  Check for updates"
+    lines << ""
+    lines << "The other Mac opens Settings and connects with this address"
+    lines << "and passphrase. This Mac has to stay open while it is shared."
+    lines << ""
+    lines << "Enter goes back."
+    lines.join("\n")
+  end
+
+  def about_text
+    [
+      "About",
+      "",
+      "EZ Organizer ver #{VERSION}",
+      "",
+      "A super simple / optimized organization app that has no GUI for maximum performance.",
+      "",
+      "- Vibe coded by Cursor AI and Jimmy",
+      "",
+      "Enter goes back."
+    ].join("\n")
+  end
+
+  def offer_update(manual: false)
+    release = fetch_latest_release
+    if release == :error || release.nil?
+      @update_status = "Couldn't check for updates." if manual
+      return
+    end
+    if release == :missing
+      @update_status = "You're on the latest version." if manual
+      return
+    end
+    unless newer_version?(release[:version], VERSION)
+      @update_version = nil
+      @update_url = nil
+      @update_status = manual ? "You're on the latest version." : nil
+      return
+    end
+    @update_version = release[:version]
+    @update_url = release[:url]
+    if !manual && skipped_update == release[:version]
+      @update_version = nil
+      @update_url = nil
+      return
+    end
+    answer = prompt_for(update_text)
+    return if answer.nil?
+    case answer.downcase
+    when "y", "yes"
+      begin
+        open_update
+        @update_status = "Opened the download for #{@update_version}."
+      rescue EzError => e
+        @update_status = e.message
+      end
+    when "n", "no"
+      remember_skip(release[:version])
+      @update_version = nil
+      @update_url = nil
+      @update_status = "Skipped #{release[:version]}."
+    else
+      @update_status = "Update #{@update_version} is available. Press u."
+    end
+  rescue EzCancel, Interrupt
+    @update_status = "Update #{@update_version} is available. Press u." if @update_version
+  end
+
+  def open_offered_update
+    if @update_url.to_s.empty?
+      offer_update(manual: true)
+      @status = @update_status if @update_status
+      return
+    end
+    open_update
+    @status = "Opened the download for #{@update_version}."
+  end
+
+  def update_text
+    [
+      "Update",
+      "",
+      "EZ Organizer #{@update_version} is available.",
+      "You are using #{VERSION}.",
+      "",
+      "y  Open the download",
+      "n  Skip this version",
+      "",
+      "Enter decides later."
+    ].join("\n")
+  end
+
+  def fetch_latest_release
+    uri = URI("https://api.github.com/repos/#{UPDATE_REPO}/releases/latest")
+    result = :error
+    Timeout.timeout(4) do
+      http = Net::HTTP.new(uri.host, uri.port)
+      http.use_ssl = true
+      http.open_timeout = 3
+      http.read_timeout = 3
+      request = Net::HTTP::Get.new(uri)
+      request["User-Agent"] = "EZ-Organizer"
+      request["Accept"] = "application/vnd.github+json"
+      response = http.request(request)
+      if response.code == "404"
+        result = :missing
+      elsif response.is_a?(Net::HTTPSuccess)
+        result = parse_release(response.body) || :error
+      end
+    end
+    result
+  rescue StandardError
+    :error
+  end
+
+  def parse_release(body)
+    data = JSON.parse(body.to_s)
+    version = data["tag_name"].to_s.sub(/\Av/i, "")
+    return nil if version.empty?
+    assets = data["assets"].is_a?(Array) ? data["assets"] : []
+    pattern = windows? ? /\.exe\z/i : /\.dmg\z/i
+    asset = assets.find { |item| item["name"].to_s =~ pattern }
+    url = asset ? asset["browser_download_url"].to_s : data["html_url"].to_s
+    url = "https://github.com/#{UPDATE_REPO}/releases/latest" if url.empty?
+    { version: version, url: url }
+  rescue JSON::ParserError
+    nil
+  end
+
+  def newer_version?(remote, local)
+    left = version_parts(remote)
+    right = version_parts(local)
+    count = [left.length, right.length].max
+    count.times do |index|
+      return true if left.fetch(index, 0) > right.fetch(index, 0)
+      return false if left.fetch(index, 0) < right.fetch(index, 0)
+    end
+    false
+  end
+
+  def version_parts(text)
+    text.to_s.sub(/\Av/i, "").split(".").map { |part| Integer(part) rescue 0 }
+  end
+
+  def open_update
+    raise EzError, "No download is available." if @update_url.to_s.empty?
+    ok = if windows?
+           system("cmd.exe", "/c", "start \"\" \"#{@update_url.gsub('"', '')}\"")
+         else
+           system("open", @update_url)
+         end
+    raise EzError, "Couldn't open the download." unless ok
+  end
+
+  def skipped_update
+    path = update_path
+    return nil unless File.file?(path)
+    File.readlines(path).each do |line|
+      key, value = line.strip.split("=", 2)
+      return value if key == "skip" && value && !value.empty?
+    end
+    nil
+  rescue SystemCallError
+    nil
+  end
+
+  def remember_skip(version)
+    File.write(update_path, "skip=#{version}\n")
+    File.chmod(0600, update_path)
+  rescue SystemCallError
+    nil
+  end
+
+  def update_path
+    File.join(@dir, "update")
+  end
+
+  def share_text
+    [
+      "Sharing this database.",
+      "",
+      "On the other Mac, choose Settings, then Connect.",
+      "Address    #{lan_address}",
+      "Port       #{SHARE_PORT}",
+      "Passphrase #{pretty_token(@share_token)}",
+      "",
+      "Leave EZ Organizer open on this Mac."
+    ].join("\n")
+  end
+
+  def connect_to_mac
+    stop_share if @sharing
+    saved_host = @remote_host.to_s
+    host_hint = saved_host.empty? ? "for example 192.168.1.20" : saved_host
+    host = prompt_for("Connect\n\nAddress of the other Mac (#{host_hint})")
+    return if host.nil?
+    host = saved_host if host.empty?
+    return if host.empty?
+    host = clean_host(host)
+    saved_port = @remote_port || SHARE_PORT
+    port_text = prompt_for("Connect\n\n#{host}\n\nPort (#{saved_port})")
+    return if port_text.nil?
+    port = port_text.empty? ? saved_port : Integer(port_text)
+    raise EzError, "Port should be a number from 1 to 65535." if port < 1 || port > 65535
+    token = prompt_for("Connect\n\n#{host}\n\nPassphrase from the other Mac")
+    return if token.nil?
+    token = @remote_token.to_s if token.empty?
+    return if token.empty?
+    token = token.downcase.gsub(/\s+/, "")
+    previous = [@remote_host, @remote_port, @remote_token, @connected, @use_local]
+    @remote_host = host
+    @remote_port = port
+    @remote_token = token
+    @connected = false
+    begin
+      remote_sqlite("SELECT 1 AS ok;", true)
+    rescue EzError
+      @remote_host, @remote_port, @remote_token, @connected, @use_local = previous
+      raise
+    end
+    @connected = true
+    @use_local = false
+    save_network
+    @status = "Connected to #{host}. This Mac is using that database."
+  rescue ArgumentError
+    raise EzError, "Port should be a number."
+  end
+
+  def start_share
+    disconnect_remote if @connected
+    @share_token = SecureRandom.hex(4) if @share_token.to_s.empty?
+    save_network
+    @server = TCPServer.new("0.0.0.0", SHARE_PORT)
+    @sharing = true
+    @server_thread = Thread.new { serve_loop }
+  rescue Errno::EADDRINUSE
+    @server = nil
+    @sharing = false
+    raise EzError, "Port #{SHARE_PORT} is already in use."
+  rescue SystemCallError => e
+    @server = nil
+    @sharing = false
+    raise EzError, "Can't share the database (#{e.message})."
+  end
+
+  def stop_share
+    @sharing = false
+    if @server
+      begin
+        @server.close
+      rescue StandardError
+        nil
+      end
+      @server = nil
+    end
+    if @server_thread
+      @server_thread.kill
+      @server_thread = nil
+    end
+  end
+
+  def serve_loop
+    loop do
+      begin
+        client = @server.accept
+      rescue StandardError
+        break
+      end
+      Thread.new(client) do |sock|
+        begin
+          handle_client(sock)
+        rescue StandardError
+          nil
+        ensure
+          sock.close rescue nil
+        end
+      end
+    end
+  end
+
+  def handle_client(sock)
+    Timeout.timeout(8) do
+      token = sock.gets.to_s.strip
+      unless secure_match(token, @share_token.to_s)
+        write_frame(sock, "1", "The other Mac rejected the passphrase.")
+        return
+      end
+      mode = sock.read(1)
+      len_bytes = sock.read(4)
+      return unless len_bytes && len_bytes.bytesize == 4
+      nbytes = len_bytes.unpack("N")[0]
+      return if nbytes.nil? || nbytes > 1_000_000
+      sql = nbytes > 0 ? sock.read(nbytes) : ""
+      return unless sql && sql.bytesize == nbytes
+      begin
+        out = run_sqlite_local(sql, mode == "J")
+        write_frame(sock, "0", out.to_s)
+      rescue EzError => e
+        write_frame(sock, "1", e.message.to_s)
+      end
+    end
+  rescue Timeout::Error
+    nil
+  end
+
+  def write_frame(sock, status, body)
+    body = body.to_s
+    sock.write(status)
+    sock.write([body.bytesize].pack("N"))
+    sock.write(body)
+  end
+
+  def secure_match(left, right)
+    return false unless left.bytesize == right.bytesize
+    diff = 0
+    left.bytes.each_with_index { |byte, i| diff |= byte ^ right.bytes[i] }
+    diff == 0
+  end
+
+  def remote_sqlite(sql, json)
+    raise EzError, "Not connected to another Mac." unless @remote_host
+    sock = nil
+    Timeout.timeout(8) do
+      sock = TCPSocket.new(@remote_host, @remote_port || SHARE_PORT)
+      sock.write(@remote_token.to_s.downcase.gsub(/\s+/, "") + "\n")
+      sock.write(json ? "J" : "T")
+      sock.write([sql.bytesize].pack("N"))
+      sock.write(sql)
+      status = sock.read(1)
+      len_bytes = sock.read(4)
+      raise EzError, "The other Mac closed the connection." unless status && len_bytes && len_bytes.bytesize == 4
+      nbytes = len_bytes.unpack("N")[0]
+      body = nbytes > 0 ? sock.read(nbytes).to_s : ""
+      raise EzError, "Couldn't read the other Mac." unless body.bytesize == nbytes
+      raise EzError, (body.empty? ? "The other Mac rejected the passphrase." : body) if status == "1"
+      raise EzError, "The other Mac rejected the passphrase." if status != "0"
+      return body
+    end
+  rescue Timeout::Error
+    raise EzError, "The other Mac did not answer."
+  rescue Errno::ECONNREFUSED, Errno::EHOSTUNREACH, Errno::ENETUNREACH, Errno::EHOSTDOWN, Errno::ETIMEDOUT, SocketError
+    raise EzError, "Can't reach #{@remote_host}."
+  ensure
+    sock.close rescue nil
+  end
+
+  def try_saved_connection
+    return if @use_local
+    return unless @remote_host && !@remote_host.empty?
+    remote_sqlite("SELECT 1 AS ok;", true)
+    @connected = true
+    @boot_status = "Connected to #{@remote_host}."
+  rescue EzError
+    @connected = false
+    @boot_status = "Couldn't reach #{@remote_host}. Using this Mac until it is sharing."
+  end
+
+  def disconnect_remote
+    @connected = false
+    @use_local = true
+    save_network
+  end
+
+  def load_network
+    path = network_path
+    return unless File.file?(path)
+    File.readlines(path).each do |line|
+      key, value = line.strip.split("=", 2)
+      next if key.nil? || value.nil?
+      case key
+      when "token" then @share_token = value
+      when "host" then @remote_host = value
+      when "port" then @remote_port = Integer(value) rescue SHARE_PORT
+      when "pass" then @remote_token = value
+      when "use" then @use_local = value == "local"
+      end
+    end
+  rescue SystemCallError
+    nil
+  end
+
+  def save_network
+    lines = []
+    lines << "token=#{@share_token}" unless @share_token.to_s.empty?
+    lines << "host=#{@remote_host}" unless @remote_host.to_s.empty?
+    lines << "port=#{@remote_port}" unless @remote_port.nil?
+    lines << "pass=#{@remote_token}" unless @remote_token.to_s.empty?
+    lines << "use=#{@use_local ? "local" : "remote"}" unless @remote_host.to_s.empty?
+    File.write(network_path, lines.empty? ? "" : lines.join("\n") + "\n")
+    File.chmod(0600, network_path)
+  rescue SystemCallError
+    nil
+  end
+
+  def network_path
+    File.join(@dir, "network")
+  end
+
+  def pretty_token(token)
+    text = token.to_s
+    return text if text.length < 8
+    text.scan(/.{1,4}/).join(" ")
+  end
+
+  def clean_host(value)
+    host = value.to_s.strip
+    raise EzError, "Enter an address like 192.168.1.20" unless host =~ /\A[A-Za-z0-9.\-]+\z/
+    host
+  end
+
+  def lan_address
+    return @lan unless @lan.to_s.empty?
+    candidates = Socket.ip_address_list.select { |addr|
+      addr.ipv4? && !addr.ipv4_loopback? && !addr.ipv4_multicast?
+    }.map(&:ip_address)
+    candidates.reject! { |ip| ip.start_with?("169.254.") }
+    preferred = candidates.find { |ip| ip.start_with?("192.168.", "10.") || private_172?(ip) }
+    @lan = preferred || candidates.first || (windows? ? "this PC" : "this Mac")
+  rescue StandardError
+    @lan = windows? ? "this PC" : "this Mac"
+  end
+
+  def private_172?(ip)
+    parts = ip.split(".")
+    return false unless parts[0] == "172"
+    octet = Integer(parts[1])
+    octet >= 16 && octet <= 31
+  rescue ArgumentError
+    false
+  end
+
+  def windows?
+    RUBY_PLATFORM =~ /mswin|mingw|cygwin/
+  end
+
+  def enable_windows_console
+    require "fiddle"
+    require "fiddle/import"
+    mod = Module.new do
+      extend Fiddle::Importer
+      dlload "kernel32.dll"
+      extern "void* GetStdHandle(long)"
+      extern "int GetConsoleMode(void*, void*)"
+      extern "int SetConsoleMode(void*, unsigned long)"
+    end
+    [-11, -12].each do |handle_id|
+      handle = mod.GetStdHandle(handle_id)
+      mode = Fiddle::Pointer.malloc(4)
+      next if mod.GetConsoleMode(handle, mode) == 0
+      current = mode[0, 4].unpack1("L")
+      mod.SetConsoleMode(handle, current | 0x0004)
+    end
+  rescue StandardError
+    nil
+  end
+
+  def exec(sql)
+    run_sqlite(sql, false)
+  end
+
+  def query_rows(sql)
+    parse_array(run_sqlite(sql, true))
+  end
+
+  def one(sql)
+    rows = query_rows(sql)
+    raise EzError, "database did not return a row" if rows.length != 1
+    rows[0]
+  end
+
+  def run_sqlite(sql, json)
+    if @connected
+      begin
+        remote_sqlite(sql, json)
+      rescue EzError => e
+        if e.message.include?("reach") || e.message.include?("closed") || e.message.include?("did not answer")
+          @connected = false
+          raise EzError, "#{e.message} Switched to this Mac's database."
+        end
+        raise
+      end
+    else
+      run_sqlite_local(sql, json)
+    end
+  end
+
+  def run_sqlite_local(sql, json)
+    args = [
+      @sqlite,
+      "-cmd", ".timeout 3000",
+      "-cmd", "PRAGMA foreign_keys=ON;",
+      "-bail"
+    ]
+    args << "-json" if json
+    args << @path << sql
+    out, err, st = Open3.capture3(*args)
+    return out if st.success?
+    if ENV["EZ_DEBUG"] && !ENV["EZ_DEBUG"].empty?
+      warn err
+      warn out
+    end
+    raise EzError, friendly_db("#{err}\n#{out}")
+  end
+
+  def parse_array(out)
+    s = out.to_s.strip
+    return [] if s.empty?
+    begin
+      data = JSON.parse(s)
+    rescue JSON::ParserError
+      raise EzError, "could not read the database response"
+    end
+    raise EzError, "could not read the database response" unless data.is_a?(Array)
+    data
+  end
+
+  def friendly_db(blob)
+    text = blob.to_s
+    return "a place with that name is already in that area" if text.include?("UNIQUE constraint failed: places")
+    return "that place already has an item with this name" if text.include?("UNIQUE constraint failed: items")
+    return "that place still has items in it" if text.include?("FOREIGN KEY constraint failed")
+    return "quantity has to be at least 1" if text.include?("CHECK constraint failed")
+    line = text.lines.map(&:strip).find { |l| !l.empty? }.to_s
+    line = line.sub(/\AError:\s*/i, "")
+    line.empty? ? "database error" : line
+  end
+
+  def q(value)
+    "'" + value.to_s.gsub("'", "''") + "'"
+  end
+
+  def qi(value)
+    Integer(value).to_s
+  end
+
+  def warn_error(err)
+    lines = err.message.to_s.split("\n")
+    warn "ez: #{lines.shift}"
+    lines.each { |line| warn line }
+  end
+end
+
+def ez_db_path
+  if ENV["EZ_DB"] && !ENV["EZ_DB"].empty?
+    File.expand_path(ENV["EZ_DB"])
+  elsif RUBY_PLATFORM =~ /mswin|mingw|cygwin/
+    base = ENV["APPDATA"]
+    base = File.expand_path("~/AppData/Roaming") if base.nil? || base.empty?
+    File.join(base, "EZ Organizer", "organizer.db")
+  else
+    File.expand_path("~/Library/Application Support/EZ Organizer/organizer.db")
+  end
+end
+
+def main
+  STDOUT.sync = true
+  STDERR.sync = true
+  begin
+    EzOrganizer.new(ez_db_path).run(ARGV)
+  rescue EzQuit
+    exit 0
+  rescue EzError => e
+    lines = e.message.to_s.split("\n")
+    warn "ez: #{lines.shift}"
+    lines.each { |line| warn line }
+    exit 1
+  rescue Interrupt
+    puts
+    exit 130
+  end
+end
+
+main if $PROGRAM_NAME == __FILE__
