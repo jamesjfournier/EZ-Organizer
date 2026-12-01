@@ -5,7 +5,7 @@
   <key>CFBundleDevelopmentRegion</key>
   <string>en</string>
   <key>CFBundleExecutable</key>
-  <string>launch</string>
+  <string>EZ Organizer</string>
   <key>CFBundleIdentifier</key>
   <string>com.ezorganizer.app</string>
   <key>CFBundleInfoDictionaryVersion</key>
@@ -19,11 +19,11 @@
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.1</string>
+  <string>1.2</string>
   <key>CFBundleVersion</key>
-  <string>1.1</string>
+  <string>1.2</string>
   <key>LSMinimumSystemVersion</key>
-  <string>10.13</string>
+  <string>11.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
 </dict>

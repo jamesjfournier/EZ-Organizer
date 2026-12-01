@@ -28,16 +28,26 @@ sips -z 512 512 "$src" --out "$ICONSET/icon_512x512.png" >/dev/null
 sips -z 1024 1024 "$src" --out "$ICONSET/icon_512x512@2x.png" >/dev/null
 iconutil -c icns "$ICONSET" -o "$ROOT/EZ Organizer.app/Contents/Resources/AppIcon.icns"
 
+echo "Building the Mac application"
+MACOS="$ROOT/macos"
+mkdir -p "$ROOT/EZ Organizer.app/Contents/MacOS"
+clang -fobjc-arc -O2 -arch x86_64 -arch arm64 -framework AppKit -framework Foundation \
+  -o "$ROOT/EZ Organizer.app/Contents/MacOS/EZ Organizer" \
+  "$MACOS/EZOrganizer.m"
+chmod 755 "$ROOT/EZ Organizer.app/Contents/MacOS/EZ Organizer"
+rm -f "$ROOT/EZ Organizer.app/Contents/MacOS/launch"
+codesign --force --deep --sign - "$ROOT/EZ Organizer.app"
+
 echo "Building the Mac app"
 rm -rf "$STAGE/EZ Organizer.app" "$STAGE/Applications"
 cp -R "$ROOT/EZ Organizer.app" "$STAGE/EZ Organizer.app"
 rm -f "$STAGE/EZ Organizer.app/Contents/Resources/ez"
 cp "$ROOT/ez" "$STAGE/EZ Organizer.app/Contents/Resources/ez"
-chmod 755 "$STAGE/EZ Organizer.app/Contents/MacOS/launch" "$STAGE/EZ Organizer.app/Contents/Resources/ez"
+chmod 755 "$STAGE/EZ Organizer.app/Contents/MacOS/EZ Organizer" "$STAGE/EZ Organizer.app/Contents/Resources/ez"
 ln -sfn /Applications "$STAGE/Applications"
 codesign --force --deep --sign - "$STAGE/EZ Organizer.app"
-rm -f "$DIST/EZ Organizer 1.1.dmg"
-hdiutil create -volname "EZ Organizer" -srcfolder "$STAGE" -ov -format UDZO "$DIST/EZ Organizer 1.1.dmg"
+rm -f "$DIST/EZ Organizer 1.2.dmg"
+hdiutil create -volname "EZ Organizer" -srcfolder "$STAGE" -ov -format UDZO "$DIST/EZ Organizer 1.2.dmg"
 
 if [ ! -x "$CACHE/7zz" ]; then
   echo "Downloading 7-Zip"
@@ -101,8 +111,8 @@ perl -pe 's/\n/\r\n/ if !/\r\n/' "$ROOT/windows/launch.cmd" > "$PAYLOAD/launch.c
 perl -pe 's/\n/\r\n/ if !/\r\n/' "$ROOT/windows/shortcut.vbs" > "$PAYLOAD/shortcut.vbs"
 cat > "$CACHE/sfx-config.txt" <<'EOF'
 ;!@Install@!UTF-8!
-Title="EZ Organizer 1.1"
-BeginPrompt="Install EZ Organizer 1.1?"
+Title="EZ Organizer 1.2"
+BeginPrompt="Install EZ Organizer 1.2?"
 ExtractTitle="Installing EZ Organizer"
 InstallPath="%LOCALAPPDATA%\\EZ Organizer"
 RunProgram="nowait:launch.cmd"
@@ -113,7 +123,7 @@ rm -f "$CACHE/app.7z"
   cd "$PAYLOAD"
   "$SEVEN" a -mx=9 -r "$CACHE/app.7z" . >/dev/null
 )
-rm -f "$DIST/EZ Organizer 1.1 Setup.exe"
-cat "$CACHE/7zSD.sfx" "$CACHE/sfx-config.txt" "$CACHE/app.7z" > "$DIST/EZ Organizer 1.1 Setup.exe"
+rm -f "$DIST/EZ Organizer 1.2 Setup.exe"
+cat "$CACHE/7zSD.sfx" "$CACHE/sfx-config.txt" "$CACHE/app.7z" > "$DIST/EZ Organizer 1.2 Setup.exe"
 echo "Built:"
-ls -lh "$DIST/EZ Organizer 1.1.dmg" "$DIST/EZ Organizer 1.1 Setup.exe"
+ls -lh "$DIST/EZ Organizer 1.2.dmg" "$DIST/EZ Organizer 1.2 Setup.exe"
