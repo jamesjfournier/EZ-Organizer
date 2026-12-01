@@ -1,37 +1,37 @@
-# EZ Organizer
+# 📦 EZ Organizer
 
-EZ Organizer ver 1.2
+### Lightweight Inventory & Storage Organization for macOS and Windows
 
-A super simple / optimized organization app that has no GUI for maximum performance. It is a text catalog of where household and office items were placed. Search for an item and it tells you the location.
+**Everything has a place. EZ Organizer helps you find it.**
 
-- Vibe coded by Cursor AI and Jimmy
+Are you like me? Do you have drawers, organization boxes, and storage containers filled with USB cables, chargers, adapters, computer components, and miscellaneous accessories? Don't you hate having to dig through multiple boxes just to find one specific cable?
 
-Current installers: [release 1.2](https://github.com/jamesjfournier/EZ-Organizer/releases/tag/v1.2)
+EZ Organizer was created to solve that exact problem.
 
-## System requirements
+Simply label your storage locations, add the items they contain, and search for whatever you need. EZ Organizer tells you where it is stored and how many you have.
 
-### Mac
+Built without a traditional graphical user interface, EZ Organizer focuses on speed, simplicity, optimization, and minimal system overhead.
 
-- macOS 11.0 or later
-- Intel or Apple silicon. The app is one universal binary.
-- The system copy of Ruby and the system `sqlite3` command. The Mac app does not install either one.
-- A screen that can show a window about 560 by 380 points or larger. The window can grow from there.
+![Version](https://img.shields.io/badge/Version-1.2-blue?style=flat-square)
+![macOS](https://img.shields.io/badge/macOS-11.0%2B-000000?style=flat-square&logo=apple&logoColor=white)
+![Windows](https://img.shields.io/badge/Windows-x64-0078D6?style=flat-square&logo=windows&logoColor=white)
+![Ruby](https://img.shields.io/badge/Language-Ruby-CC342D?style=flat-square&logo=ruby&logoColor=white)
+![SQLite](https://img.shields.io/badge/Database-SQLite-003B57?style=flat-square&logo=sqlite&logoColor=white)
+![Network](https://img.shields.io/badge/Network-Shared%20Database-brightgreen?style=flat-square)
 
-Open **EZ Organizer.app**. It has its own window and the bins icon in the Dock. Quit with `q`, or close the window.
+### ⬇️ Download
 
-`Ctrl` or `Cmd` and `+` or `-` change the text size and the window size. `Ctrl` or `Cmd` and `0` returns to the normal size.
+[![Download EZ Organizer](https://img.shields.io/badge/Download-EZ%20Organizer%201.2-blue?style=for-the-badge&logo=github)](https://github.com/jamesjfournier/EZ-Organizer/releases/tag/v1.2)
 
-### Windows
+Available for macOS and 64-bit Windows.
 
-- 64-bit Windows. Windows on ARM can run the installer through x64 emulation.
-- No separate Ruby or SQLite install. Both are inside the installer.
-- The app opens in a console window.
+---
 
-The installer puts the program in `%LOCALAPPDATA%\EZ Organizer` and adds an **EZ Organizer** shortcut to the Start menu.
+## 🖥️ Application Overview
 
-## Using it
+![EZ Organizer Main Application Interface](assets/app-main-view.png)
 
-The home screen is a numbered menu:
+EZ Organizer uses a lightweight, interactive text-based interface with six main menu options:
 
 1. Search
 2. Create location
@@ -40,76 +40,358 @@ The home screen is a numbered menu:
 5. Remove or edit locations
 6. Settings
 
-`Esc` cancels the current step and returns to the home screen. `Enter` on an empty prompt goes back one step. `q` quits.
+No complicated organizational hierarchy. No unnecessary graphical elements. Just a simple, searchable inventory of your belongings.
 
-A location is a name plus an optional area, written as `Box 1 @ Garage`. The same item name in the same location increases the quantity. Kind and color are inferred from the location name. Kinds are box, drawer, shelf, bin, cabinet, closet, room, and other.
+**Know what you have. Know where it is. Find it in seconds.**
 
-The same catalog can be used from a terminal with the `ez` script. One command and then exit still works, for example `./ez find hdmi`.
+---
 
-## Where the data lives
+## ✨ Features
 
-The catalog is one SQLite file. Reinstalling the app leaves that file in place.
+### 📦 Storage Location Management
 
-| System | Database |
-| --- | --- |
-| Mac | `~/Library/Application Support/EZ Organizer/organizer.db` |
+- Create and label storage locations.
+- Organize boxes, drawers, shelves, cabinets, and other storage spaces.
+- Edit or remove existing locations.
+- Automatically identify storage types and colors from location names.
+
+### 🏷️ Item Management
+
+- Add items directly to storage locations.
+- Track item quantities.
+- Move items between locations.
+- Remove items from your inventory.
+- Automatically increase quantities when adding existing items.
+
+### 🔍 Quick Search
+
+- Quickly search your entire inventory.
+- Identify where an item is stored.
+- View available quantities.
+- Find items stored in multiple locations.
+
+### 🌐 Network Database Sharing
+
+- Share a single database across multiple computers.
+- Access and update the same inventory over your local network.
+- Avoid maintaining duplicate inventories.
+- Switch between local and shared databases.
+
+### ⚡ Lightweight & Optimized
+
+- Fast, text-based interface.
+- Minimal application overhead.
+- Lightweight SQLite database.
+- No additional Ruby package dependencies.
+- No cloud service required for inventory management.
+- Adjustable text size on macOS.
+- Built-in GitHub update checking.
+
+---
+
+## 📸 Application Walkthrough
+
+<table>
+  <tr>
+    <td width="33%" align="center">
+      <b>Storage Locations</b>
+      <br><br>
+      <img src="assets/storage-locations.png" alt="Storage Locations" width="100%">
+      <br><br>
+      Create and manage storage locations.
+    </td>
+    <td width="33%" align="center">
+      <b>Item Management</b>
+      <br><br>
+      <img src="assets/add-item.png" alt="Add Items" width="100%">
+      <br><br>
+      Catalog items and their quantities.
+    </td>
+    <td width="33%" align="center">
+      <b>Quick Search</b>
+      <br><br>
+      <img src="assets/item-search.png" alt="Item Search" width="100%">
+      <br><br>
+      Quickly find where items are stored.
+    </td>
+  </tr>
+</table>
+
+---
+
+## 💡 How It Works
+
+### 01. Create Your Locations
+
+Label your physical storage spaces and create corresponding locations inside EZ Organizer.
+
+For example:
+
+- Box 1
+- Box 2
+- Top Drawer
+- Bottom Drawer
+- Shelf 1
+
+### 02. Add Your Items
+
+Catalog the items and quantities contained within each location.
+
+```text
+Box 1
+├── HDMI Cable          x5
+├── DisplayPort Cable   x3
+└── USB-C Cable         x8
+
+Box 2
+├── Apple Charger       x2
+├── Laptop Charger      x3
+└── USB Power Adapter   x4
+
+Top Drawer
+├── Wireless Mouse      x2
+├── USB Flash Drive     x4
+└── Spare SSD           x1
+```
+
+### 03. Search & Find
+
+Need an HDMI cable? Select **Search** and enter the item name.
+
+Example search result:
+
+| Item | Location | Quantity |
+|---|---|---|
+| HDMI Cable | Box 1 | 5 |
+
+You now know exactly where your HDMI cables are stored and how many you have.
+
+**Create a location. Add your items. Find them whenever you need them.**
+
+---
+
+## 🌐 Shared Network Database
+
+EZ Organizer allows multiple computers on the same local network to access a single shared inventory database.
+
+```text
+     MacBook                 Windows PC
+        │                         │
+        └───────────┬─────────────┘
+                    │
+              Local Network
+               TCP Port 8787
+                    │
+          ┌─────────────────────┐
+          │  EZ Organizer Host  │
+          │                     │
+          │    organizer.db     │
+          │   SQLite Database   │
+          └─────────────────────┘
+```
+
+### Setting Up Database Sharing
+
+1. Open EZ Organizer on the host computer.
+2. Navigate to **Settings** and enable sharing.
+3. Note the displayed host address and passphrase.
+4. Open EZ Organizer on another computer.
+5. Connect using the host address and passphrase.
+
+Both computers can now read and write to the same live database.
+
+The host application must remain open while sharing. If the host is unavailable when a client starts, the client falls back to its local database.
+
+Local and shared databases remain separate. Automatic merging of offline changes is not documented.
+
+Database sharing uses a direct network connection over TCP port `8787`, rather than a shared folder.
+
+**One database. Multiple computers. One organized inventory.**
+
+---
+
+## ⌨️ Keyboard Controls
+
+| Key | Action |
+|---|---|
+| `1` through `6` | Select a menu option |
+| `Esc` | Cancel and return to the home screen |
+| `Enter` on an empty prompt | Return to the previous step |
+| `q` | Quit the application |
+| `u` | Check for updates |
+
+### macOS Window Controls
+
+| Shortcut | Action |
+|---|---|
+| `Cmd` or `Ctrl` + `+` | Increase text and window size |
+| `Cmd` or `Ctrl` + `-` | Decrease text and window size |
+| `Cmd` or `Ctrl` + `0` | Restore default size |
+
+---
+
+## 🛠️ Technical Specifications
+
+| Component | Specification |
+|---|---|
+| Application | EZ Organizer |
+| Version | 1.2 |
+| Platforms | macOS and Windows |
+| Programming Language | Ruby |
+| macOS Wrapper | Objective-C / AppKit |
+| User Interface | Interactive text-based interface |
+| Database | SQLite |
+| Ruby Dependencies | Standard library only |
+| macOS Architecture | Universal (Intel & Apple Silicon) |
+| Windows Architecture | x64 |
+| Windows Ruby Version | 3.4.13 |
+| Windows SQLite Version | 3.54.1 |
+| Network Support | Local Area Network (LAN) |
+| Network Port | TCP 8787 |
+| Update Service | GitHub Releases |
+
+EZ Organizer is built around a single Ruby script named `ez`, which communicates with SQLite through the `sqlite3` command-line program.
+
+The macOS version uses a lightweight native AppKit window, while the Windows version operates in a console window with bundled Ruby and SQLite runtimes.
+
+---
+
+## 💾 Data Storage
+
+EZ Organizer stores its entire inventory in a single SQLite database file.
+
+Your database remains in place when the application is reinstalled.
+
+| Operating System | Database Location |
+|---|---|
+| macOS | `~/Library/Application Support/EZ Organizer/organizer.db` |
 | Windows | `%APPDATA%\EZ Organizer\organizer.db` |
 
-Set `EZ_DB` to use a different file. Next to the database, the app also keeps:
+All inventory data is stored locally or accessed through your configured network host.
 
-- `history`, recent typed lines
-- `network`, the saved share address and passphrase, readable only by the current user
-- `update`, the version the user chose to skip
+---
 
-## Sharing between computers
+## 🚀 Installation & Setup
 
-Settings can share the database with another computer on the same network. One computer hosts the file. The other uses that live database. This is a direct connection, not a shared folder.
+Download the latest installers from the [GitHub Releases page](https://github.com/jamesjfournier/EZ-Organizer/releases).
 
-- The host opens Settings and turns sharing on.
-- The host shows its address and a passphrase, and has to stay open while sharing.
-- The other computer opens Settings, connects with that address and passphrase, and then reads and writes the host database.
-- Sharing listens on TCP port **8787**.
-- Choosing “Use this Mac's database” stops using the remote file. The local catalog is left as it was.
+### 🍎 macOS
 
-If the host is off when the client starts, the client keeps its saved address and uses its own database until the host is sharing again.
+**System Requirements**
 
-## Updates
+- macOS 11.0 Big Sur or newer.
+- Intel or Apple Silicon processor.
+- System-provided Ruby and SQLite.
+- Display capable of showing a window approximately 560 × 380 points or larger.
 
-On startup the app asks GitHub whether a newer release exists. A newer version can be opened, skipped, or left for later. Press `u` on the home screen to open an offered download or check again. The check uses `https://api.github.com/repos/jamesjfournier/EZ-Organizer/releases/latest`. On a Mac it opens the `.dmg`. On Windows it opens the `.exe`.
+**Installation**
 
-## Technical details
+1. Download `EZ Organizer 1.2.dmg`.
+2. Open the disk image.
+3. Install `EZ Organizer.app`.
+4. Launch the application.
 
-The interface is one Ruby script, `ez`. It uses only the Ruby standard library. SQLite is the separate `sqlite3` command-line program, started with foreign keys on and a 3 second busy timeout. The script sends SQL and reads JSON back.
+The application opens in its own window and displays its bins icon in the Dock.
 
-Two tables:
+### 🪟 Windows
 
-- `places`: name, kind, color, area, notes. The same name can exist in different areas. Name plus area must be unique, ignoring case.
-- `items`: name, place, quantity of at least 1, notes. The same item name can exist in different places. Name plus place must be unique, ignoring case. A place that still has items cannot be removed.
+**System Requirements**
 
-### Mac app
+- 64-bit Windows.
+- Windows on ARM supported through x64 emulation.
 
-`EZ Organizer.app` is a small AppKit program, `macos/EZOrganizer.m`. It opens a window, runs `/usr/bin/ruby` on the bundled `ez` script in a pseudoterminal, and draws the text. The bundle id is `com.ezorganizer.app`. The window title and terminal size follow the text screen, including when the window is resized.
+**Installation**
 
-The script also runs in Terminal or iTerm if you start `ez` yourself. There, `Cmd` plus and minus are the terminal’s own text zoom, and the script refits the layout.
+1. Download `EZ Organizer 1.2 Setup.exe`.
+2. Run the installer.
+3. Launch EZ Organizer from the Start menu.
 
-### Windows app
+No separate Ruby or SQLite installation is required. Both are included in the installer.
 
-The Windows build is a 7-Zip self-extracting installer. It carries Ruby 3.4.13 x64 and SQLite 3.54.1, plus `ez`. `windows/launch.cmd` starts that Ruby with UTF-8 and points `EZ_SQLITE` at the bundled `sqlite3.exe`.
+---
 
-### Other environment variables
+## 📁 Project Structure
 
-| Variable | Effect |
-| --- | --- |
-| `EZ_DB` | Database file to open |
-| `EZ_SQLITE` | `sqlite3` program to run |
-| `EZ_PLAIN` | Scrolling prompt instead of the full-screen menu |
-| `NO_COLOR`, `EZ_NO_COLOR` | Turn color off |
+```text
+EZ-Organizer/
+│
+├── assets/
+│   ├── app-main-view.png
+│   ├── storage-locations.png
+│   ├── add-item.png
+│   └── item-search.png
+│
+├── macos/
+│   └── EZOrganizer.m
+│
+├── windows/
+│   └── launch.cmd
+│
+├── ez
+├── package
+└── README.md
+```
 
-### Building installers
+---
 
-From the project folder, `./package` builds both installers:
+## 🔨 Building From Source
 
-- `dist/EZ Organizer 1.2.dmg`
-- `dist/EZ Organizer 1.2 Setup.exe`
+Both macOS and Windows installers can be generated using the packaging script.
 
-The Mac build needs the Xcode command-line tools (`clang`, `iconutil`, `hdiutil`, and `codesign`). The disk image is ad-hoc signed. The Windows build downloads its runtime tools into `build/cache` while it runs. `build/` is a local cache and is not part of the app.
+From the project directory, run:
+
+```bash
+./package
+```
+
+The packaging process generates:
+
+```text
+dist/
+├── EZ Organizer 1.2.dmg
+└── EZ Organizer 1.2 Setup.exe
+```
+
+The macOS build requires the Xcode Command Line Tools. The disk image is ad-hoc signed.
+
+The Windows build automatically downloads its required runtime tools into `build/cache/`.
+
+---
+
+## 🔄 Application Updates
+
+EZ Organizer automatically checks GitHub for newer releases on startup.
+
+Users can download an available update, skip a version, or leave it for later.
+
+Press `u` from the home screen to manually check for updates.
+
+[View All Releases](https://github.com/jamesjfournier/EZ-Organizer/releases)
+
+---
+
+## 👨‍💻 About the Project
+
+EZ Organizer was inspired by a simple everyday frustration: owning plenty of useful equipment but never remembering exactly where it was stored.
+
+I wanted an application that would let me label my organization boxes, list what was inside them, and quickly find whatever I needed without digging through every container.
+
+Not every application needs a complicated graphical interface. EZ Organizer was designed around three core principles:
+
+- **Speed:** Find what you need quickly.
+- **Simplicity:** Locations and items. Nothing unnecessarily complicated.
+- **Efficiency:** Minimal overhead and lightweight architecture.
+
+**Software should solve problems, not create complexity.**
+
+### Development
+
+Vibe coded by **Jimmy & Cursor AI**.
+
+---
+
+### 📦 Everything has a place. EZ Organizer helps you find it.
+
+**Less searching. More doing.**
+
+*EZ Organizer | Version 1.2*
