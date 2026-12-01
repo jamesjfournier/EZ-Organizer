@@ -108,14 +108,18 @@ cp -R "$CACHE/ruby/." "$PAYLOAD/runtime/"
 cp "$CACHE/sqlite3.exe" "$PAYLOAD/runtime/bin/sqlite3.exe"
 cp "$ROOT/ez" "$PAYLOAD/ez"
 perl -pe 's/\n/\r\n/ if !/\r\n/' "$ROOT/windows/launch.cmd" > "$PAYLOAD/launch.cmd"
+perl -pe 's/\n/\r\n/ if !/\r\n/' "$ROOT/windows/install.cmd" > "$PAYLOAD/install.cmd"
 perl -pe 's/\n/\r\n/ if !/\r\n/' "$ROOT/windows/shortcut.vbs" > "$PAYLOAD/shortcut.vbs"
+# 7zSD.sfx extracts to a temp folder, then runs RunProgram with CreateProcess.
+# It does not understand InstallPath or "nowait:", so those made Windows look
+# for a program named nowait:launch.cmd. install.cmd copies the files into
+# Local AppData and starts the app from there.
 perl -e 'print join("\r\n", @ARGV), "\r\n"' \
   ';!@Install@!UTF-8!' \
   'Title="EZ Organizer 1.2"' \
   'BeginPrompt="Install EZ Organizer 1.2?"' \
-  'ExtractTitle="Installing EZ Organizer"' \
-  'InstallPath="%LOCALAPPDATA%\\EZ Organizer"' \
-  'RunProgram="nowait:launch.cmd"' \
+  'Directory=""' \
+  'RunProgram="cmd.exe /c install.cmd"' \
   ';!@InstallEnd@!' > "$CACHE/sfx-config.txt"
 rm -f "$CACHE/app.7z"
 (
