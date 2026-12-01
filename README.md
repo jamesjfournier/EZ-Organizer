@@ -29,6 +29,8 @@ Available for macOS and 64-bit Windows.
 
 ## 🖥️ Application Overview
 
+![EZ Organizer Main Application Interface](assets/app-main-view.png)
+
 EZ Organizer uses a lightweight, interactive text-based interface with six main menu options:
 
 1. Search
@@ -337,6 +339,7 @@ No separate Ruby or SQLite installation is required. Both are included in the in
 EZ-Organizer/
 │
 ├── assets/
+│   ├── app-main-view.png
 │   ├── storage-locations.png
 │   ├── add-item-1.png
 │   ├── add-item-2.png
