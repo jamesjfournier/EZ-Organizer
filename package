@@ -109,19 +109,20 @@ cp "$CACHE/sqlite3.exe" "$PAYLOAD/runtime/bin/sqlite3.exe"
 cp "$ROOT/ez" "$PAYLOAD/ez"
 perl -pe 's/\n/\r\n/ if !/\r\n/' "$ROOT/windows/launch.cmd" > "$PAYLOAD/launch.cmd"
 perl -pe 's/\n/\r\n/ if !/\r\n/' "$ROOT/windows/shortcut.vbs" > "$PAYLOAD/shortcut.vbs"
-cat > "$CACHE/sfx-config.txt" <<'EOF'
-;!@Install@!UTF-8!
-Title="EZ Organizer 1.2"
-BeginPrompt="Install EZ Organizer 1.2?"
-ExtractTitle="Installing EZ Organizer"
-InstallPath="%LOCALAPPDATA%\\EZ Organizer"
-RunProgram="nowait:launch.cmd"
-;!@InstallEnd@!
-EOF
+perl -e 'print join("\r\n", @ARGV), "\r\n"' \
+  ';!@Install@!UTF-8!' \
+  'Title="EZ Organizer 1.2"' \
+  'BeginPrompt="Install EZ Organizer 1.2?"' \
+  'ExtractTitle="Installing EZ Organizer"' \
+  'InstallPath="%LOCALAPPDATA%\\EZ Organizer"' \
+  'RunProgram="nowait:launch.cmd"' \
+  ';!@InstallEnd@!' > "$CACHE/sfx-config.txt"
 rm -f "$CACHE/app.7z"
 (
   cd "$PAYLOAD"
-  "$SEVEN" a -mx=9 -r "$CACHE/app.7z" . >/dev/null
+  # 7zSD.sfx cannot unpack the filters 7-Zip uses by default, so the
+  # archive stays plain LZMA. That is what the installer stub can extract.
+  "$SEVEN" a -t7z -mx=9 -m0=LZMA -md=16m -mf- -r "$CACHE/app.7z" . >/dev/null
 )
 rm -f "$DIST/EZ Organizer 1.2 Setup.exe"
 cat "$CACHE/7zSD.sfx" "$CACHE/sfx-config.txt" "$CACHE/app.7z" > "$DIST/EZ Organizer 1.2 Setup.exe"
