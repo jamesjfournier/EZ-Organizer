@@ -1806,7 +1806,7 @@ class EzOrganizer
         return
       when "3"
         disconnect_remote
-        @status = "Using this Mac's database."
+        @status = "Using this PC's database."
         return
       when "4"
         prompt_for(about_text)
@@ -1824,7 +1824,7 @@ class EzOrganizer
   def settings_text
     lines = ["Settings", ""]
     if @sharing
-      lines << "  This Mac is sharing #{lan_address} port #{SHARE_PORT}."
+      lines << "  This PC is sharing #{lan_address} port #{SHARE_PORT}."
       lines << "  Passphrase #{pretty_token(@share_token)}"
       lines << ""
       lines << "  1  Stop sharing"
@@ -1834,14 +1834,14 @@ class EzOrganizer
     if @connected
       lines << "  2  Connected to #{@remote_host}"
     else
-      lines << "  2  Connect to another Mac"
+      lines << "  2  Connect to another PC"
     end
-    lines << "  3  Use this Mac's database"
+    lines << "  3  Use this PC's database"
     lines << "  4  About"
     lines << "  5  Check for updates"
     lines << ""
-    lines << "The other Mac opens Settings and connects with this address"
-    lines << "and passphrase. This Mac has to stay open while it is shared."
+    lines << "The other PC opens Settings and connects with this address"
+    lines << "and passphrase. This PC has to stay open while it is shared."
     lines << ""
     lines << "Enter goes back."
     lines.join("\n")
@@ -2019,12 +2019,12 @@ class EzOrganizer
     [
       "Sharing this database.",
       "",
-      "On the other Mac, choose Settings, then Connect.",
+      "On the other PC, choose Settings, then Connect.",
       "Address    #{lan_address}",
       "Port       #{SHARE_PORT}",
       "Passphrase #{pretty_token(@share_token)}",
       "",
-      "Leave EZ Organizer open on this Mac."
+      "Leave EZ Organizer open on this PC."
     ].join("\n")
   end
 
@@ -2032,7 +2032,7 @@ class EzOrganizer
     stop_share if @sharing
     saved_host = @remote_host.to_s
     host_hint = saved_host.empty? ? "for example 192.168.1.20" : saved_host
-    host = prompt_for("Connect\n\nAddress of the other Mac (#{host_hint})")
+    host = prompt_for("Connect\n\nAddress of the other PC (#{host_hint})")
     return if host.nil?
     host = saved_host if host.empty?
     return if host.empty?
@@ -2042,7 +2042,7 @@ class EzOrganizer
     return if port_text.nil?
     port = port_text.empty? ? saved_port : Integer(port_text)
     raise EzError, "Port should be a number from 1 to 65535." if port < 1 || port > 65535
-    token = prompt_for("Connect\n\n#{host}\n\nPassphrase from the other Mac")
+    token = prompt_for("Connect\n\n#{host}\n\nPassphrase from the other PC")
     return if token.nil?
     token = @remote_token.to_s if token.empty?
     return if token.empty?
@@ -2061,7 +2061,7 @@ class EzOrganizer
     @connected = true
     @use_local = false
     save_network
-    @status = "Connected to #{host}. This Mac is using that database."
+    @status = "Connected to #{host}. This PC is using that database."
   rescue ArgumentError
     raise EzError, "Port should be a number."
   end
@@ -2122,7 +2122,7 @@ class EzOrganizer
     Timeout.timeout(8) do
       token = sock.gets.to_s.strip
       unless secure_match(token, @share_token.to_s)
-        write_frame(sock, "1", "The other Mac rejected the passphrase.")
+        write_frame(sock, "1", "The other PC rejected the passphrase.")
         return
       end
       mode = sock.read(1)
@@ -2158,7 +2158,7 @@ class EzOrganizer
   end
 
   def remote_sqlite(sql, json)
-    raise EzError, "Not connected to another Mac." unless @remote_host
+    raise EzError, "Not connected to another PC." unless @remote_host
     sock = nil
     Timeout.timeout(8) do
       sock = TCPSocket.new(@remote_host, @remote_port || SHARE_PORT)
@@ -2168,16 +2168,16 @@ class EzOrganizer
       sock.write(sql)
       status = sock.read(1)
       len_bytes = sock.read(4)
-      raise EzError, "The other Mac closed the connection." unless status && len_bytes && len_bytes.bytesize == 4
+      raise EzError, "The other PC closed the connection." unless status && len_bytes && len_bytes.bytesize == 4
       nbytes = len_bytes.unpack("N")[0]
       body = nbytes > 0 ? sock.read(nbytes).to_s : ""
-      raise EzError, "Couldn't read the other Mac." unless body.bytesize == nbytes
-      raise EzError, (body.empty? ? "The other Mac rejected the passphrase." : body) if status == "1"
-      raise EzError, "The other Mac rejected the passphrase." if status != "0"
+      raise EzError, "Couldn't read the other PC." unless body.bytesize == nbytes
+      raise EzError, (body.empty? ? "The other PC rejected the passphrase." : body) if status == "1"
+      raise EzError, "The other PC rejected the passphrase." if status != "0"
       return body
     end
   rescue Timeout::Error
-    raise EzError, "The other Mac did not answer."
+    raise EzError, "The other PC did not answer."
   rescue Errno::ECONNREFUSED, Errno::EHOSTUNREACH, Errno::ENETUNREACH, Errno::EHOSTDOWN, Errno::ETIMEDOUT, SocketError
     raise EzError, "Can't reach #{@remote_host}."
   ensure
@@ -2192,7 +2192,7 @@ class EzOrganizer
     @boot_status = "Connected to #{@remote_host}."
   rescue EzError
     @connected = false
-    @boot_status = "Couldn't reach #{@remote_host}. Using this Mac until it is sharing."
+    @boot_status = "Couldn't reach #{@remote_host}. Using this PC until it is sharing."
   end
 
   def disconnect_remote
@@ -2255,9 +2255,9 @@ class EzOrganizer
     }.map(&:ip_address)
     candidates.reject! { |ip| ip.start_with?("169.254.") }
     preferred = candidates.find { |ip| ip.start_with?("192.168.", "10.") || private_172?(ip) }
-    @lan = preferred || candidates.first || (windows? ? "this PC" : "this Mac")
+    @lan = preferred || candidates.first || "this PC"
   rescue StandardError
-    @lan = windows? ? "this PC" : "this Mac"
+    @lan = "this PC"
   end
 
   def private_172?(ip)
@@ -2315,7 +2315,7 @@ class EzOrganizer
       rescue EzError => e
         if e.message.include?("reach") || e.message.include?("closed") || e.message.include?("did not answer")
           @connected = false
-          raise EzError, "#{e.message} Switched to this Mac's database."
+          raise EzError, "#{e.message} Switched to this PC's database."
         end
         raise
       end
@@ -2325,10 +2325,13 @@ class EzOrganizer
   end
 
   def run_sqlite_local(sql, json)
+    # SQLite 3.54 exits after a successful -cmd SQL statement when -bail is
+    # set, so the real statement never runs and the result looks empty.
+    # The timeout stays a dot-command. Foreign keys are the first statement.
+    sql = "PRAGMA foreign_keys=ON;\n#{sql}"
     args = [
       @sqlite,
       "-cmd", ".timeout 3000",
-      "-cmd", "PRAGMA foreign_keys=ON;",
       "-bail"
     ]
     args << "-json" if json
